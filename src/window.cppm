@@ -352,6 +352,12 @@ export class window
             if(const char* c = std::getenv("AUROREENGINE_PROFILE_FRAME_INTERVAL")) {
                 config.profileFrameInterval = std::max<uint64_t>(1, std::stoull(c));
             }
+            // Diagnostic: write VMA's detailed JSON statistics after a frame.
+            if(const char* c = std::getenv("AUROREENGINE_MEMORY_STATS"); c && *c) {
+                memoryStatsPath = c;
+                memoryStatsFrame = 600;
+                if(const char* f = std::getenv("AUROREENGINE_MEMORY_STATS_FRAME")) memoryStatsFrame = std::stoull(f);
+            }
             static sdl::initializer sdl_init;
             if(!config.headless) {
                 spdlog::debug("Initializing SDL window");
@@ -694,6 +700,7 @@ export class window
                         ms(afterPresent - frameStart));
                 }
 
+                if(totalFrameNumber == memoryStatsFrame) dumpMemoryStatistics();
                 currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 
                 totalFrameNumber++;
@@ -964,6 +971,20 @@ export class window
         std::function<void(const OffscreenFrame&)> offscreenSink;
         std::vector<std::uint8_t> offscreenPixels;
         std::optional<PresentationResources> normalPresentation;
+
+        std::filesystem::path memoryStatsPath;
+        std::uint64_t memoryStatsFrame = std::numeric_limits<std::uint64_t>::max();
+        void dumpMemoryStatistics() {
+            if(memoryStatsPath.empty() || !allocatorInitialized) return;
+            char* text = allocator.buildStatsString(VK_TRUE);
+            if(!text) return;
+            {
+                std::ofstream out(memoryStatsPath, std::ios::binary);
+                out << text;
+            }
+            allocator.freeStatsString(text);
+            spdlog::info("Wrote Vulkan memory statistics to {}", memoryStatsPath.string());
+        }
 
         void requirePresentationOwner() const {
             if(std::this_thread::get_id()!=presentationOwner)

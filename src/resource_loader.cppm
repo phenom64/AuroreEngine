@@ -252,7 +252,10 @@ export class resource_loader
                 std::tie(stagingBuffer, allocation) = allocator.createBuffer(buffer_info, alloc_info);
             }
 
-            std::unique_ptr<uint8_t[]> cpuBuffer = std::make_unique<uint8_t[]>(stagingSize);
+            // Generated (LoaderFunction) textures decode into host memory before
+            // the staging copy. Allocate it per task so 16 MiB is not kept
+            // resident for the loader's lifetime after startup.
+            std::unique_ptr<uint8_t[]> cpuBuffer;
 
             spdlog::info("[Resource Loader {}]: Started", index);
             std::unique_lock<std::mutex> l(lock);
@@ -291,6 +294,8 @@ export class resource_loader
                     try {
                         if(task.type == LoadType::Texture)
                         {
+                            if(std::holds_alternative<LoaderFunction>(task.src))
+                                cpuBuffer = std::make_unique_for_overwrite<uint8_t[]>(stagingSize);
                             okay = load_texture(index, task, lock, device, allocator, allocation, commandBuffer.get(), cpuBuffer.get(), stagingSize, stagingBuffer, stagingOwner);
                         }
                         else if(task.type == LoadType::Model)
@@ -359,6 +364,7 @@ export class resource_loader
                         error = std::make_exception_ptr(std::runtime_error("Failed loading " + task.source_name()));
                     }
 
+                    cpuBuffer.reset();
                     task.state->store(loading_state::loaded, std::memory_order_release);
                     task.state->notify_all();
 
