@@ -358,6 +358,21 @@ export class window
                 memoryStatsFrame = 600;
                 if(const char* f = std::getenv("AUROREENGINE_MEMORY_STATS_FRAME")) memoryStatsFrame = std::stoull(f);
             }
+            // Configure joystick/controller hints BEFORE SDL_Init so background
+            // controller delivery works reliably while the main SDL window is
+            // minimised behind an active In-Game XMB overlay. Disable WGI on
+            // Windows because Windows.Gaming.Input frequently drops readings
+            // across Win32 foreground transitions; XInput + HIDAPI stay active.
+            sdl::SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", config.headless ? "0" : "1");
+#ifdef _WIN32
+            sdl::SetHint("SDL_JOYSTICK_WGI", "0");
+            sdl::SetHint("SDL_XINPUT_ENABLED", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_PS4", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_PS5", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_XBOX", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_SWITCH", "1");
+#endif
             static sdl::initializer sdl_init;
             if(!config.headless) {
                 spdlog::debug("Initializing SDL window");
@@ -517,9 +532,14 @@ export class window
                     afterEvents = now;
                     auto dt = std::chrono::duration<double>(now - lastFrame).count();
 
-                    // Honour FPS limit if set — sleep until target time based on lastFrame
-                    if(config.fpsLimit > 0) {
-                        auto frame_time = std::chrono::duration<double>(std::chrono::seconds(1)) / config.fpsLimit;
+                    // Honour FPS limit if set — and always pace offscreen
+                    // presentation (which has no swapchain VSync) so it never
+                    // spins uncapped doing GPU->CPU readbacks.
+                    const int effectiveLimit = offscreenPresentation
+                        ? (config.fpsLimit > 0 ? std::min(config.fpsLimit, 60) : 60)
+                        : config.fpsLimit;
+                    if(effectiveLimit > 0) {
+                        auto frame_time = std::chrono::duration<double>(std::chrono::seconds(1)) / effectiveLimit;
                         auto target = lastFrame + frame_time;
                         if(now < target) {
                             std::this_thread::sleep_until(target);
@@ -566,13 +586,14 @@ export class window
                             offscreenSink(OffscreenFrame{std::span<const std::uint8_t>{offscreenPixels.data(),bytes},
                                 swapchainExtent.width,swapchainExtent.height,swapchainExtent.width*4,swapchainFormat.format});
                         } else if(!config.headless_output_dir.empty() || config.headless_terminal || config.workaround_no_swapchain) {
-                            std::vector<char> data(swapchainExtent.width*swapchainExtent.height*4);
+                            const std::size_t readbackBytes = static_cast<std::size_t>(swapchainExtent.width) * swapchainExtent.height * 4;
+                            if(offscreenPixels.size() < readbackBytes) offscreenPixels.resize(readbackBytes);
                             r = allocator.copyAllocationToMemory(headlessOutputAllocations[imageIndex].get(),
-                                0, data.data(), swapchainExtent.width*swapchainExtent.height*4);
+                                0, offscreenPixels.data(), readbackBytes);
                             if(r != vk::Result::eSuccess)
                                 spdlog::error("Copying headlessOutputAllocations[{}] to memory failed with result {}", imageIndex, vk::to_string(r));
 
-                            sdl::unique_surface surface{sdl::CreateRGBSurfaceWithFormatFrom(data.data(),
+                            sdl::unique_surface surface{sdl::CreateRGBSurfaceWithFormatFrom(offscreenPixels.data(),
                                 swapchainExtent.width, swapchainExtent.height, 32, swapchainExtent.width*4,
                                 sdl::PixelFormatEnumVales::ARGB8888)};
 
@@ -588,7 +609,7 @@ export class window
                                 } else if(ext == ".jpg" || ext == ".jpeg") {
                                     sdl::image::SaveJPG(surface.get(), path.string().c_str(), config.headless_output_quality);
                                 } else if(ext == ".bmp") {
-                                    save_bmp(data, static_cast<int>(swapchainExtent.width), static_cast<int>(swapchainExtent.height), path);
+                                    save_bmp(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, static_cast<int>(swapchainExtent.width), static_cast<int>(swapchainExtent.height), path);
                                 } else {
                                     spdlog::error("Unknown output format \"{}\". Supported formats are: PNG, JPG, BMP", ext);
                                     spdlog::warn("Disabling output of images!");
@@ -597,7 +618,7 @@ export class window
                                 spdlog::debug("Saved headless output to {}", path.string());
                             }
                             if(config.headless_terminal) {
-                                terminal_output(data, swapchainExtent, std::cout);
+                                terminal_output(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, swapchainExtent, std::cout);
                                 std::cout << std::flush;
                             }
                             if(config.workaround_no_swapchain) {

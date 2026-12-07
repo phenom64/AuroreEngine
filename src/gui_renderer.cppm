@@ -150,8 +150,8 @@ export class gui_renderer {
             const float ny=(baseline-pixels*font_renderer->baselineEm())/static_cast<float>(frame_size.height);
             apply_view();
             const bool fading=opacity_gradient!=glm::vec3(1);
-            const glm::vec4 bounds=fading?glm::vec4(nx*frame_size.width,nx*frame_size.width+font_renderer->measureText(text,scale*0.5f).x*frame_size.width,0.172f,0.438f):glm::vec4(0);
-            font_renderer->renderText(commandBuffer,frame,renderPass,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.812f));
+            const glm::vec4 bounds=fading?glm::vec4(nx*frame_size.width,nx*frame_size.width+font_renderer->measureText(text,scale*0.5f).x*frame_size.width,0.08f,0.50f):glm::vec4(0);
+            font_renderer->renderText(commandBuffer,frame,renderPass,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.92f));
         }
         float text_width_pixels(std::string_view text,float pixels) const {
             return font_renderer->measureText(text,pixels/static_cast<float>(frame_size.height)*font_renderer->emScale()*0.5f).x*frame_size.width;
