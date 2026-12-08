@@ -14,6 +14,7 @@ module;
 #endif
 
 #include "swapchain_policy.hpp"
+#include "frame_pacer.hpp"
 #include "queue_family_policy.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -538,15 +539,24 @@ export class window
                     const int effectiveLimit = offscreenPresentation
                         ? (config.fpsLimit > 0 ? std::min(config.fpsLimit, 60) : 60)
                         : config.fpsLimit;
-                    if(effectiveLimit > 0) {
-                        auto frame_time = std::chrono::duration<double>(std::chrono::seconds(1)) / effectiveLimit;
-                        auto target = lastFrame + frame_time;
-                        if(now < target) {
-                            std::this_thread::sleep_until(target);
+                    // Skipped when vsync already paces at or below the cap.
+                    // Frames are due on a fixed cadence rather than one
+                    // frame after whenever the last sleep happened to wake.
+                    if(effectiveLimit > 0 && (displayRefreshHz < 0 || totalFrameNumber % 120 == 0)) displayRefreshHz = queryRefreshRate();
+                    const bool vsync_paced = !offscreenPresentation && !config.headless && !config.workaround_no_swapchain &&
+                        !detail::frame_limit_needed(effectiveLimit, static_cast<VkPresentModeKHR>(swapchainPresentMode), displayRefreshHz);
+                    if(effectiveLimit > 0 && !vsync_paced) {
+                        const auto frame_time = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(1.0 / effectiveLimit));
+                        const auto due = detail::next_frame_due(lastFrame + frame_time, now, frame_time);
+                        if(now < due) {
+                            detail::sleep_until_precise(due);
                             now = std::chrono::steady_clock::now();
                         }
+                        lastFrame = due;
+                    } else {
+                        lastFrame = now;
                     }
-                    lastFrame = now;
                     afterLimiter = now;
                 }
 
@@ -742,6 +752,15 @@ export class window
                     fpsCount++;
                 }
             }
+        }
+
+        // Refresh rate of the display the window is on, or 0 if unknown.
+        int queryRefreshRate() const {
+            if(config.headless || config.workaround_no_swapchain || !win) return 0;
+            SDL_DisplayMode mode{};
+            const int display = SDL_GetWindowDisplayIndex(win.get());
+            if(display < 0 || SDL_GetCurrentDisplayMode(display, &mode) != 0) return 0;
+            return mode.refresh_rate;
         }
 
         void recreateSwapchain(bool recreate = true) {
@@ -943,6 +962,7 @@ export class window
         uint64_t framesInSecond{};
         std::chrono::steady_clock::time_point lastFPS;
         int fpsCount{};
+        int displayRefreshHz = -1;
         double currentFPS{};
         int refreshRate{};
         bool swapchainDirty = false;
