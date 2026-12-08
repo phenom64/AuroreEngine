@@ -150,8 +150,8 @@ export class gui_renderer {
             const float ny=(baseline-pixels*font_renderer->baselineEm())/static_cast<float>(frame_size.height);
             apply_view();
             const bool fading=opacity_gradient!=glm::vec3(1);
-            const glm::vec4 bounds=fading?glm::vec4(nx*frame_size.width,nx*frame_size.width+font_renderer->measureText(text,scale*0.5f).x*frame_size.width,0.172f,0.438f):glm::vec4(0);
-            font_renderer->renderText(commandBuffer,frame,renderPass,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.812f));
+            const glm::vec4 bounds=fading?glm::vec4(nx*frame_size.width,nx*frame_size.width+font_renderer->measureText(text,scale*0.5f).x*frame_size.width,0.08f,0.50f):glm::vec4(0);
+            font_renderer->renderText(commandBuffer,frame,renderPass,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.92f));
         }
         float text_width_pixels(std::string_view text,float pixels) const {
             return font_renderer->measureText(text,pixels/static_cast<float>(frame_size.height)*font_renderer->emScale()*0.5f).x*frame_size.width;
@@ -187,7 +187,8 @@ export class gui_renderer {
         }
 
         void draw_glass_frame(float x,float y,float width,float height,float opacity=1) {
-            apply_view();image_renderer->renderGlassFrame(commandBuffer,frame,renderPass,x,y,width,height,opacity);
+            // Respect the inherited colour stack so fades hide the frame too.
+            apply_view();image_renderer->renderGlassFrame(commandBuffer,frame,renderPass,x,y,width,height,opacity*color.a);
         }
         void draw_image_a(const texture& texture, float x, float y, float scaleX = 1.0f, float scaleY = 1.0f,
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0), bool center = true)

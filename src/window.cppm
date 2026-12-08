@@ -14,12 +14,15 @@ module;
 #endif
 
 #include "swapchain_policy.hpp"
+#include "frame_pacer.hpp"
+#include "queue_family_policy.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <iostream>
@@ -29,6 +32,7 @@ module;
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -153,6 +157,15 @@ export struct window_config {
     bool workaround_no_swapchain = false;
 };
 
+// Borrowed, tightly packed BGRA8 sRGB pixels. The callback is synchronous on
+// the window owner thread after GPU completion; bytes must not be retained.
+// RGB contains the renderer's linear-premultiplied color, encoded by sRGB.
+export struct OffscreenFrame {
+    std::span<const std::uint8_t> bytes;
+    std::uint32_t width{},height{},row_stride{};
+    vk::Format format{vk::Format::eB8G8R8A8Srgb};
+};
+
 static std::filesystem::path env_path(const char* name) {
     const char* value = std::getenv(name);
     if(value && *value) {
@@ -243,6 +256,9 @@ export class window
             current_renderer.reset();
             loader.reset();
 
+            offscreenSink = {};
+            normalPresentation.reset();
+
             headlessTextures.clear();
             headlessOutputBuffers.clear();
             headlessOutputAllocations.clear();
@@ -263,6 +279,7 @@ export class window
         }
 
         void init() {
+            presentationOwner=std::this_thread::get_id();
             if(const char* c = std::getenv("AUROREENGINE_HEADLESS")) {
                 std::string_view sv{c};
                 if(sv == "1") {
@@ -336,6 +353,27 @@ export class window
             if(const char* c = std::getenv("AUROREENGINE_PROFILE_FRAME_INTERVAL")) {
                 config.profileFrameInterval = std::max<uint64_t>(1, std::stoull(c));
             }
+            // Diagnostic: write VMA's detailed JSON statistics after a frame.
+            if(const char* c = std::getenv("AUROREENGINE_MEMORY_STATS"); c && *c) {
+                memoryStatsPath = c;
+                memoryStatsFrame = 600;
+                if(const char* f = std::getenv("AUROREENGINE_MEMORY_STATS_FRAME")) memoryStatsFrame = std::stoull(f);
+            }
+            // Configure joystick/controller hints BEFORE SDL_Init so background
+            // controller delivery works reliably while the main SDL window is
+            // minimised behind an active In-Game XMB overlay. Disable WGI on
+            // Windows because Windows.Gaming.Input frequently drops readings
+            // across Win32 foreground transitions; XInput + HIDAPI stay active.
+            sdl::SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", config.headless ? "0" : "1");
+#ifdef _WIN32
+            sdl::SetHint("SDL_JOYSTICK_WGI", "0");
+            sdl::SetHint("SDL_XINPUT_ENABLED", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_PS4", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_PS5", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_XBOX", "1");
+            sdl::SetHint("SDL_JOYSTICK_HIDAPI_SWITCH", "1");
+#endif
             static sdl::initializer sdl_init;
             if(!config.headless) {
                 spdlog::debug("Initializing SDL window");
@@ -364,6 +402,83 @@ export class window
             if(loader) loader->waitIdle();
             std::scoped_lock queueGuard(queueLock);
             if(device) device->waitIdle();
+        }
+
+        [[nodiscard]] bool offscreen_presentation_active() const noexcept {
+            return offscreenPresentation;
+        }
+
+        // Invoke before loop() or from phase::after_events(), never render() or
+        // the frame sink. Re-entry replaces only the sink extent/callback and
+        // keeps the original surface swapchain retained for eventual restore.
+        void begin_offscreen_presentation(vk::Extent2D extent,
+            std::function<void(const OffscreenFrame&)> sink) {
+            requirePresentationOwner();
+            if(config.headless || config.workaround_no_swapchain)
+                throw std::runtime_error("Offscreen presentation requires a normal surface window; headless and no-swapchain output are separate modes");
+            if(!device || !allocatorInitialized || !surface ||
+               (!offscreenPresentation && !swapchain))
+                throw std::runtime_error("Offscreen presentation requires an initialized surface window");
+            if(!sink)throw std::invalid_argument("Offscreen presentation requires a frame sink callback");
+            validateOffscreenExtent(extent);
+
+            std::scoped_lock lock(renderLock);
+            PresentationCall transition(presentationTransition);
+            // Allocate every image, view, copy buffer, command buffer and sync
+            // object before changing fields visible to the current phase.
+            auto next=makeOffscreenPresentation(extent);
+            next.dirty=swapchainDirty;
+            waitIdle();
+            auto previous=takePresentation();
+            const bool wasOffscreen=offscreenPresentation;
+            auto previousSink=std::move(offscreenSink);
+            installPresentation(std::move(next));
+            offscreenPresentation=true;offscreenSink=std::move(sink);
+            try {
+                if(current_renderer)current_renderer->prepare(swapchainImages,swapchainImageViewsRaw);
+            } catch(const std::exception& error) {
+                // Device loss must not bypass restoration of the public
+                // presentation state, even when draining itself fails.
+                try{waitIdle();}catch(...){}
+                auto rejected=takePresentation();
+                installPresentation(std::move(previous));
+                offscreenPresentation=wasOffscreen;offscreenSink=std::move(previousSink);
+                try {if(current_renderer)current_renderer->prepare(swapchainImages,swapchainImageViewsRaw);}
+                catch(...) {throw std::runtime_error("Offscreen preparation failed and the restored phase could not prepare; stop rendering and recreate the phase");}
+                throw std::runtime_error(std::string("Offscreen preparation failed; previous presentation restored: ")+error.what());
+            } catch(...) {
+                try{waitIdle();}catch(...){}
+                auto rejected=takePresentation();installPresentation(std::move(previous));
+                offscreenPresentation=wasOffscreen;offscreenSink=std::move(previousSink);
+                if(current_renderer)current_renderer->prepare(swapchainImages,swapchainImageViewsRaw);
+                throw;
+            }
+            if(!wasOffscreen)normalPresentation.emplace(std::move(previous));
+        }
+
+        void end_offscreen_presentation() {
+            requirePresentationOwner();
+            if(!offscreenPresentation)return;
+            std::scoped_lock lock(renderLock);
+            PresentationCall transition(presentationTransition);
+            waitIdle();
+            auto previous=takePresentation();auto previousSink=std::move(offscreenSink);
+            auto normal=std::move(*normalPresentation);
+            // Real-window resize notifications during the sink are deferred
+            // until the retained WSI presentation is visible again.
+            normal.dirty=normal.dirty||previous.dirty;
+            installPresentation(std::move(normal));offscreenPresentation=false;
+            try {
+                if(current_renderer)current_renderer->prepare(swapchainImages,swapchainImageViewsRaw);
+            } catch(...) {
+                try{waitIdle();}catch(...){}
+                normalPresentation.emplace(takePresentation());
+                installPresentation(std::move(previous));offscreenPresentation=true;offscreenSink=std::move(previousSink);
+                try {if(current_renderer)current_renderer->prepare(swapchainImages,swapchainImageViewsRaw);}
+                catch(...) {throw std::runtime_error("Normal presentation and rollback preparation failed; stop rendering and recreate the phase");}
+                throw std::runtime_error("Normal presentation could not prepare; the previous frame sink remains active");
+            }
+            normalPresentation.reset();
         }
 
         void loop() {
@@ -398,6 +513,7 @@ export class window
                     if(quit) {
                         return;
                     }
+                    if(current_renderer) current_renderer->after_events();
                     afterEvents = std::chrono::steady_clock::now();
                     afterLimiter = afterEvents;
                 } else {
@@ -406,36 +522,54 @@ export class window
                     if(quit) {
                         return;
                     }
+                    if(current_renderer) current_renderer->after_events();
+                    if(!offscreenPresentation && !config.workaround_no_swapchain &&
+                       (SDL_GetWindowFlags(win.get())&SDL_WINDOW_MINIMIZED)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        continue;
+                    }
 
                     auto now = std::chrono::steady_clock::now();
                     afterEvents = now;
                     auto dt = std::chrono::duration<double>(now - lastFrame).count();
 
-                    // Honour FPS limit if set — sleep until target time based on lastFrame
-                    if(config.fpsLimit > 0) {
-                        auto frame_time = std::chrono::duration<double>(std::chrono::seconds(1)) / config.fpsLimit;
-                        auto target = lastFrame + frame_time;
-                        if(now < target) {
-                            std::this_thread::sleep_until(target);
+                    // Honour FPS limit if set — and always pace offscreen
+                    // presentation (which has no swapchain VSync) so it never
+                    // spins uncapped doing GPU->CPU readbacks.
+                    const int effectiveLimit = offscreenPresentation
+                        ? (config.fpsLimit > 0 ? std::min(config.fpsLimit, 60) : 60)
+                        : config.fpsLimit;
+                    // Skipped when vsync already paces at or below the cap.
+                    // Frames are due on a fixed cadence rather than one
+                    // frame after whenever the last sleep happened to wake.
+                    if(effectiveLimit > 0 && (displayRefreshHz < 0 || totalFrameNumber % 120 == 0)) displayRefreshHz = queryRefreshRate();
+                    const bool vsync_paced = !offscreenPresentation && !config.headless && !config.workaround_no_swapchain &&
+                        !detail::frame_limit_needed(effectiveLimit, static_cast<VkPresentModeKHR>(swapchainPresentMode), displayRefreshHz);
+                    if(effectiveLimit > 0 && !vsync_paced) {
+                        const auto frame_time = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(1.0 / effectiveLimit));
+                        const auto due = detail::next_frame_due(lastFrame + frame_time, now, frame_time);
+                        if(now < due) {
+                            detail::sleep_until_precise(due);
                             now = std::chrono::steady_clock::now();
                         }
+                        lastFrame = due;
+                    } else {
+                        lastFrame = now;
                     }
-                    lastFrame = now;
                     afterLimiter = now;
                 }
 
-                if(!config.headless&&!config.workaround_no_swapchain&&
-                   (SDL_GetWindowFlags(win.get())&SDL_WINDOW_MINIMIZED)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    continue;
-                }
                 std::scoped_lock lock(renderLock);
+                PresentationCall frame(presentationFrame);
                 r = device->waitForFences(inFlightFences[currentFrame], true, UINT64_MAX);
-                if(r != vk::Result::eSuccess)
+                if(r != vk::Result::eSuccess) {
+                    if(offscreenPresentation)throw std::runtime_error("Offscreen render fence wait failed: "+vk::to_string(r));
                     spdlog::error("Waiting for inFlightFences[{}] failed with result {}", currentFrame, vk::to_string(r));
+                }
                 afterFence = std::chrono::steady_clock::now();
 
-                if(swapchainDirty && !config.headless && !config.workaround_no_swapchain) {
+                if(swapchainDirty && !offscreenPresentation && !config.headless && !config.workaround_no_swapchain) {
                     spdlog::debug("Swapchain marked dirty; recreating before acquire");
                     recreateSwapchain();
                     continue;
@@ -443,23 +577,33 @@ export class window
 
                 unsigned int imageIndex = 0;
                 bool suboptimalAcquire = false;
-                if(config.headless || config.workaround_no_swapchain) {
+                if(offscreenPresentation || config.headless || config.workaround_no_swapchain) {
                     // This is incredibly weird and hacky, but by some miracle it works.
                     imageIndex = (currentFrame)%swapchainImageCount;
 
                     if(imagesInFlight[imageIndex]) {
                         r = device->waitForFences({imagesInFlight[imageIndex], headlessFences[imageIndex].get()}, true, UINT64_MAX);
-                        if(r != vk::Result::eSuccess)
+                        if(r != vk::Result::eSuccess) {
+                            if(offscreenPresentation)throw std::runtime_error("Offscreen readback fence wait failed: "+vk::to_string(r));
                             spdlog::error("Waiting for imagesInFlight[{0}] and headlessFences[{0}] failed with result {1}", imageIndex, vk::to_string(r));
+                        }
 
-                        if(!config.headless_output_dir.empty() || config.headless_terminal || config.workaround_no_swapchain) {
-                            std::vector<char> data(swapchainExtent.width*swapchainExtent.height*4);
+                        if(offscreenPresentation) {
+                            const auto bytes=static_cast<std::size_t>(swapchainExtent.width)*swapchainExtent.height*4;
+                            r=allocator.copyAllocationToMemory(headlessOutputAllocations[imageIndex].get(),0,offscreenPixels.data(),bytes);
+                            if(r!=vk::Result::eSuccess)
+                                throw std::runtime_error("Offscreen GPU readback failed: "+vk::to_string(r));
+                            offscreenSink(OffscreenFrame{std::span<const std::uint8_t>{offscreenPixels.data(),bytes},
+                                swapchainExtent.width,swapchainExtent.height,swapchainExtent.width*4,swapchainFormat.format});
+                        } else if(!config.headless_output_dir.empty() || config.headless_terminal || config.workaround_no_swapchain) {
+                            const std::size_t readbackBytes = static_cast<std::size_t>(swapchainExtent.width) * swapchainExtent.height * 4;
+                            if(offscreenPixels.size() < readbackBytes) offscreenPixels.resize(readbackBytes);
                             r = allocator.copyAllocationToMemory(headlessOutputAllocations[imageIndex].get(),
-                                0, data.data(), swapchainExtent.width*swapchainExtent.height*4);
+                                0, offscreenPixels.data(), readbackBytes);
                             if(r != vk::Result::eSuccess)
                                 spdlog::error("Copying headlessOutputAllocations[{}] to memory failed with result {}", imageIndex, vk::to_string(r));
 
-                            sdl::unique_surface surface{sdl::CreateRGBSurfaceWithFormatFrom(data.data(),
+                            sdl::unique_surface surface{sdl::CreateRGBSurfaceWithFormatFrom(offscreenPixels.data(),
                                 swapchainExtent.width, swapchainExtent.height, 32, swapchainExtent.width*4,
                                 sdl::PixelFormatEnumVales::ARGB8888)};
 
@@ -475,7 +619,7 @@ export class window
                                 } else if(ext == ".jpg" || ext == ".jpeg") {
                                     sdl::image::SaveJPG(surface.get(), path.string().c_str(), config.headless_output_quality);
                                 } else if(ext == ".bmp") {
-                                    save_bmp(data, static_cast<int>(swapchainExtent.width), static_cast<int>(swapchainExtent.height), path);
+                                    save_bmp(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, static_cast<int>(swapchainExtent.width), static_cast<int>(swapchainExtent.height), path);
                                 } else {
                                     spdlog::error("Unknown output format \"{}\". Supported formats are: PNG, JPG, BMP", ext);
                                     spdlog::warn("Disabling output of images!");
@@ -484,7 +628,7 @@ export class window
                                 spdlog::debug("Saved headless output to {}", path.string());
                             }
                             if(config.headless_terminal) {
-                                terminal_output(data, swapchainExtent, std::cout);
+                                terminal_output(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, swapchainExtent, std::cout);
                                 std::cout << std::flush;
                             }
                             if(config.workaround_no_swapchain) {
@@ -500,7 +644,6 @@ export class window
                     commandBuffer.begin(vk::CommandBufferBeginInfo());
                     commandBuffer.end();
 
-                    vk::PipelineStageFlags waitStages = vk::PipelineStageFlagBits::eColorAttachmentOutput;
                     vk::SubmitInfo submitInfo(0, {}, {}, 1, &commandBuffer, 1, &imageAvailableSemaphores[currentFrame].get());
                     submitGraphics(submitInfo, {});
                     afterAcquire = std::chrono::steady_clock::now();
@@ -535,7 +678,7 @@ export class window
                 current_renderer->render(imageIndex, imageAvailableSemaphores[currentFrame].get(), renderFinishedSemaphores[imageIndex].get(), inFlightFences[currentFrame]);
                 afterRender = std::chrono::steady_clock::now();
 
-                if(config.headless || config.workaround_no_swapchain) {
+                if(offscreenPresentation || config.headless || config.workaround_no_swapchain) {
                     device->resetFences(headlessFences[imageIndex].get());
 
                     vk::CommandBuffer& commandBuffer = headlessCommandBuffersPost[imageIndex];
@@ -553,7 +696,7 @@ export class window
                             vk::Extent3D(swapchainExtent, 1)));
                     commandBuffer.end();
 
-                    vk::PipelineStageFlags waitStages = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+                    vk::PipelineStageFlags waitStages = vk::PipelineStageFlagBits::eTransfer;
                     vk::SubmitInfo submitInfo(1, &renderFinishedSemaphores[imageIndex].get(), &waitStages, 1, &commandBuffer, 0, {});
                     submitGraphics(submitInfo, headlessFences[imageIndex].get());
                     afterPresent = std::chrono::steady_clock::now();
@@ -588,6 +731,7 @@ export class window
                         ms(afterPresent - frameStart));
                 }
 
+                if(totalFrameNumber == memoryStatsFrame) dumpMemoryStatistics();
                 currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 
                 totalFrameNumber++;
@@ -610,12 +754,27 @@ export class window
             }
         }
 
+        // Refresh rate of the display the window is on, or 0 if unknown.
+        int queryRefreshRate() const {
+            if(config.headless || config.workaround_no_swapchain || !win) return 0;
+            SDL_DisplayMode mode{};
+            const int display = SDL_GetWindowDisplayIndex(win.get());
+            if(display < 0 || SDL_GetCurrentDisplayMode(display, &mode) != 0) return 0;
+            return mode.refresh_rate;
+        }
+
         void recreateSwapchain(bool recreate = true) {
             std::scoped_lock lock(renderLock);
             std::scoped_lock queueGuard(queueLock);
             spdlog::debug("(Re)Creating swapchain");
 
-            if(config.headless || config.workaround_no_swapchain) {
+            if(offscreenPresentation || config.headless || config.workaround_no_swapchain) {
+                return;
+            }
+            if(recreate && (SDL_GetWindowFlags(win.get())&SDL_WINDOW_MINIMIZED)) {
+                // Presentation can become out-of-date after a frame has been
+                // acquired. Keep its resources until the surface is restored.
+                swapchainDirty=true;
                 return;
             }
 
@@ -632,7 +791,13 @@ export class window
                 return p == config.preferredPresentMode;
             });
             swapchainPresentMode = presentModeIt == swapchainSupport.presentModes.end() ? swapchainSupport.presentModes[0] : *presentModeIt;
-            swapchainExtent = chooseSwapchainExtent(swapchainSupport.capabilities);
+            const auto nextExtent = chooseSwapchainExtent(swapchainSupport.capabilities);
+            if(nextExtent.width==0 || nextExtent.height==0) {
+                if(!recreate) throw std::runtime_error("Cannot create a swapchain for a zero-sized surface");
+                swapchainDirty=true;
+                return;
+            }
+            swapchainExtent = nextExtent;
             swapchainImageCount = swapchainSupport.capabilities.minImageCount + 1;
             if(swapchainSupport.capabilities.maxImageCount > 0) {
                 swapchainImageCount = std::min(swapchainImageCount, swapchainSupport.capabilities.maxImageCount);
@@ -650,6 +815,16 @@ export class window
                 swapchainFormat.format, swapchainFormat.colorSpace,
                 swapchainExtent, 1, usage);
             swapchain_info.setPresentMode(swapchainPresentMode);
+            // Graphics renders, the present queue presents. If they are different
+            // families the images must be shared concurrently: the engine records
+            // no queue-family ownership transfers.
+            const auto sharing = detail::choose_swapchain_sharing(
+                queueFamilyIndices.graphicsFamily.value(), queueFamilyIndices.presentFamily.value());
+            if(sharing.concurrent) {
+                swapchain_info.setImageSharingMode(vk::SharingMode::eConcurrent);
+                swapchain_info.setQueueFamilyIndexCount(sharing.count);
+                swapchain_info.setPQueueFamilyIndices(sharing.indices.data());
+            }
             swapchain_info.setOldSwapchain(recreate ? swapchain.get() : vk::SwapchainKHR{});
             swapchain_info.setCompositeAlpha(static_cast<vk::CompositeAlphaFlagBitsKHR>(detail::choose_composite_alpha(
                 static_cast<VkCompositeAlphaFlagsKHR>(swapchainSupport.capabilities.supportedCompositeAlpha))));
@@ -787,6 +962,7 @@ export class window
         uint64_t framesInSecond{};
         std::chrono::steady_clock::time_point lastFPS;
         int fpsCount{};
+        int displayRefreshHz = -1;
         double currentFPS{};
         int refreshRate{};
         bool swapchainDirty = false;
@@ -804,6 +980,140 @@ export class window
 
         vk::UniqueDebugUtilsMessengerEXT debugMessenger;
     private:
+        struct PresentationCall {
+            bool& active;
+            explicit PresentationCall(bool& value):active(value){active=true;}
+            ~PresentationCall(){active=false;}
+        };
+        struct PresentationResources {
+            vk::SurfaceFormatKHR format;
+            vk::PresentModeKHR presentMode{};
+            vk::Extent2D extent;
+            std::uint32_t count{};
+            vk::ImageLayout finalLayout{};
+            bool dirty{};
+            std::vector<texture> textures;
+            vk::UniqueSwapchainKHR swapchain;
+            std::vector<vk::Image> images;
+            std::vector<vk::UniqueImageView> views;
+            std::vector<vk::ImageView> rawViews;
+            vk::UniqueCommandPool commandPool;
+            std::vector<vk::CommandBuffer> before,after;
+            std::vector<vma::UniqueAllocation> allocations;
+            std::vector<vma::UniqueBuffer> buffers;
+            std::vector<vk::UniqueFence> copyFences;
+            std::vector<vk::UniqueSemaphore> available,finished;
+            std::vector<vk::UniqueFence> fences;
+            std::vector<vk::Fence> imagesInFlight,inFlight;
+            std::vector<std::uint8_t> pixels;
+        };
+        bool offscreenPresentation{},presentationTransition{},presentationFrame{};
+        std::thread::id presentationOwner{std::this_thread::get_id()};
+        std::function<void(const OffscreenFrame&)> offscreenSink;
+        std::vector<std::uint8_t> offscreenPixels;
+        std::optional<PresentationResources> normalPresentation;
+
+        std::filesystem::path memoryStatsPath;
+        std::uint64_t memoryStatsFrame = std::numeric_limits<std::uint64_t>::max();
+        void dumpMemoryStatistics() {
+            if(memoryStatsPath.empty() || !allocatorInitialized) return;
+            char* text = allocator.buildStatsString(VK_TRUE);
+            if(!text) return;
+            {
+                std::ofstream out(memoryStatsPath, std::ios::binary);
+                out << text;
+            }
+            allocator.freeStatsString(text);
+            spdlog::info("Wrote Vulkan memory statistics to {}", memoryStatsPath.string());
+        }
+
+        void requirePresentationOwner() const {
+            if(std::this_thread::get_id()!=presentationOwner)
+                throw std::runtime_error("Presentation transitions must run on the window owner thread");
+            if(presentationTransition||presentationFrame)
+                throw std::runtime_error("Schedule presentation transitions before loop() or in phase::after_events(), outside render() and the frame sink");
+        }
+        void validateOffscreenExtent(vk::Extent2D extent) const {
+            const auto limit=physicalDevice.getProperties().limits.maxImageDimension2D;
+            if(!extent.width||!extent.height||extent.width>limit||extent.height>limit||
+               extent.width>static_cast<std::uint32_t>(std::numeric_limits<int>::max())||
+               extent.height>static_cast<std::uint32_t>(std::numeric_limits<int>::max())||
+               extent.width>std::numeric_limits<std::uint32_t>::max()/4||
+               static_cast<std::uint64_t>(extent.width)*extent.height>std::numeric_limits<std::size_t>::max()/4)
+                throw std::invalid_argument("Offscreen extent must be nonzero and fit the device's native 2D image and row-stride limits");
+            constexpr auto format=vk::Format::eB8G8R8A8Srgb;
+            const auto required=vk::FormatFeatureFlagBits::eColorAttachment|vk::FormatFeatureFlagBits::eTransferSrc;
+            if((physicalDevice.getFormatProperties(format).optimalTilingFeatures&required)!=required)
+                throw std::runtime_error("This device cannot render and read back BGRA8 sRGB offscreen images");
+            try {
+                const auto properties=physicalDevice.getImageFormatProperties(format,vk::ImageType::e2D,vk::ImageTiling::eOptimal,
+                    vk::ImageUsageFlagBits::eColorAttachment|vk::ImageUsageFlagBits::eTransferSrc|vk::ImageUsageFlagBits::eTransferDst|vk::ImageUsageFlagBits::eSampled,{});
+                const auto bytes=static_cast<std::uint64_t>(extent.width)*extent.height*4;
+                if(extent.width>properties.maxExtent.width||extent.height>properties.maxExtent.height||bytes>properties.maxResourceSize)
+                    throw std::runtime_error("The requested native offscreen extent exceeds this format's image limits");
+            }catch(const vk::SystemError& error) {
+                throw std::runtime_error(std::string("BGRA8 sRGB offscreen images are unavailable on this device: ")+error.what());
+            }
+        }
+        PresentationResources makeOffscreenPresentation(vk::Extent2D extent) {
+            PresentationResources result;
+            result.format={vk::Format::eB8G8R8A8Srgb,vk::ColorSpaceKHR::eSrgbNonlinear};
+            result.presentMode=vk::PresentModeKHR::eImmediate;result.extent=extent;
+            result.count=static_cast<std::uint32_t>(MAX_FRAMES_IN_FLIGHT);
+            result.finalLayout=vk::ImageLayout::eTransferSrcOptimal;
+            const auto bytes=static_cast<std::size_t>(extent.width)*extent.height*4;
+            result.pixels.resize(bytes);result.textures.reserve(result.count);result.images.reserve(result.count);
+            result.views.reserve(result.count);result.rawViews.reserve(result.count);
+            for(std::uint32_t i=0;i<result.count;++i) {
+                result.textures.emplace_back(device.get(),allocator,static_cast<int>(extent.width),static_cast<int>(extent.height),
+                    vk::ImageUsageFlagBits::eColorAttachment|vk::ImageUsageFlagBits::eTransferDst|vk::ImageUsageFlagBits::eTransferSrc|vk::ImageUsageFlagBits::eSampled,
+                    result.format.format,vk::SampleCountFlagBits::e1);
+                result.images.push_back(result.textures.back().image);
+                result.views.push_back(device->createImageViewUnique(vk::ImageViewCreateInfo({},result.images.back(),vk::ImageViewType::e2D,
+                    result.format.format,{},vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor,0,1,0,1))));
+                result.rawViews.push_back(result.views.back().get());
+                auto [buffer,allocation]=allocator.createBufferUnique(vk::BufferCreateInfo({},bytes,vk::BufferUsageFlagBits::eTransferDst),
+                    vma::AllocationCreateInfo({},vma::MemoryUsage::eGpuToCpu));
+                result.buffers.push_back(std::move(buffer));result.allocations.push_back(std::move(allocation));
+                result.copyFences.push_back(device->createFenceUnique(vk::FenceCreateInfo()));
+                result.available.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
+                result.finished.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
+                result.fences.push_back(device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled)));
+                result.inFlight.push_back(result.fences.back().get());
+            }
+            result.imagesInFlight.assign(result.count,vk::Fence{});
+            result.commandPool=device->createCommandPoolUnique(vk::CommandPoolCreateInfo(vk::CommandPoolCreateFlagBits::eResetCommandBuffer,queueFamilyIndices.graphicsFamily.value()));
+            result.before=device->allocateCommandBuffers(vk::CommandBufferAllocateInfo(result.commandPool.get(),vk::CommandBufferLevel::ePrimary,result.count));
+            result.after=device->allocateCommandBuffers(vk::CommandBufferAllocateInfo(result.commandPool.get(),vk::CommandBufferLevel::ePrimary,result.count));
+            return result;
+        }
+        PresentationResources takePresentation() {
+            PresentationResources result;
+            result.format=swapchainFormat;result.presentMode=swapchainPresentMode;result.extent=swapchainExtent;
+            result.count=swapchainImageCount;result.finalLayout=swapchainFinalLayout;result.dirty=swapchainDirty;
+            result.swapchain=std::move(swapchain);result.images=std::move(swapchainImages);
+            result.views=std::move(swapchainImageViews);result.rawViews=std::move(swapchainImageViewsRaw);
+            result.textures=std::move(headlessTextures);result.commandPool=std::move(headlessCommandPool);
+            result.before=std::move(headlessCommandBuffersPre);result.after=std::move(headlessCommandBuffersPost);
+            result.buffers=std::move(headlessOutputBuffers);result.allocations=std::move(headlessOutputAllocations);
+            result.copyFences=std::move(headlessFences);result.available=std::move(imageAvailableSemaphores);
+            result.finished=std::move(renderFinishedSemaphores);result.fences=std::move(fences);
+            result.imagesInFlight=std::move(imagesInFlight);result.inFlight=std::move(inFlightFences);
+            result.pixels=std::move(offscreenPixels);return result;
+        }
+        void installPresentation(PresentationResources resources) {
+            swapchainFormat=resources.format;swapchainPresentMode=resources.presentMode;swapchainExtent=resources.extent;
+            swapchainImageCount=resources.count;swapchainFinalLayout=resources.finalLayout;swapchainDirty=resources.dirty;
+            swapchain=std::move(resources.swapchain);swapchainImages=std::move(resources.images);
+            swapchainImageViews=std::move(resources.views);swapchainImageViewsRaw=std::move(resources.rawViews);
+            headlessTextures=std::move(resources.textures);headlessCommandPool=std::move(resources.commandPool);
+            headlessCommandBuffersPre=std::move(resources.before);headlessCommandBuffersPost=std::move(resources.after);
+            headlessOutputBuffers=std::move(resources.buffers);headlessOutputAllocations=std::move(resources.allocations);
+            headlessFences=std::move(resources.copyFences);imageAvailableSemaphores=std::move(resources.available);
+            renderFinishedSemaphores=std::move(resources.finished);fences=std::move(resources.fences);
+            imagesInFlight=std::move(resources.imagesInFlight);inFlightFences=std::move(resources.inFlight);
+            offscreenPixels=std::move(resources.pixels);
+        }
         vk::Extent2D chooseSwapchainExtent(const vk::SurfaceCapabilitiesKHR& capabilities) {
             if(capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
                 window_width = capabilities.currentExtent.width;
@@ -1189,6 +1499,11 @@ export class window
             allocator_info.setInstance(instance.get());
             vma::VulkanFunctions functs{instance.getDispatch().vkGetInstanceProcAddr, device.getDispatch().vkGetDeviceProcAddr};
             allocator_info.setPVulkanFunctions(&functs);
+            // VMA reserves 256 MiB blocks on large heaps by default, so a shell
+            // using ~270 MiB held ~600 MiB, half of it empty. 64 MiB blocks keep
+            // the reserve close to use, which matters on 1-2 GiB handhelds;
+            // larger images get memory of their own as before.
+            allocator_info.setPreferredLargeHeapBlockSize(64ull * 1024 * 1024);
             allocator = vma::createAllocator(allocator_info);
             allocatorInitialized = true;
 
@@ -1315,25 +1630,27 @@ export class window
             return score;
         }
         QueueFamilyIndices findQueueFamilies(vk::PhysicalDevice phyDev) {
-            QueueFamilyIndices indices{};
-
+            const bool usesSurface = !config.headless && !config.workaround_no_swapchain;
             auto families = phyDev.getQueueFamilyProperties();
 
-            unsigned index = 0;
+            std::vector<detail::queue_family_caps> caps;
+            caps.reserve(families.size());
+            uint32_t index = 0;
             for(auto& family : families)
             {
-                if(family.queueFlags & vk::QueueFlagBits::eGraphics)
-                    indices.graphicsFamily = index;
-                else if(family.queueFlags & vk::QueueFlagBits::eTransfer)
-                    indices.transferFamily = index;
-                if(!config.headless && !config.workaround_no_swapchain && phyDev.getSurfaceSupportKHR(index, surface.get()))
-                    indices.presentFamily = index;
+                caps.push_back({
+                    .graphics = static_cast<bool>(family.queueFlags & vk::QueueFlagBits::eGraphics),
+                    .transfer = static_cast<bool>(family.queueFlags & vk::QueueFlagBits::eTransfer),
+                    .present = usesSurface && phyDev.getSurfaceSupportKHR(index, surface.get()) == VK_TRUE,
+                });
                 index++;
             }
-            if(config.headless || config.workaround_no_swapchain) {
-                indices.presentFamily = indices.graphicsFamily;
-            }
+            const auto selected = detail::select_queue_families(caps, usesSurface);
 
+            QueueFamilyIndices indices{};
+            indices.graphicsFamily = selected.graphics;
+            indices.presentFamily = selected.present;
+            indices.transferFamily = selected.transfer;
             return indices;
         }
         SwapChainSupportDetails querySwapChainSupport(vk::PhysicalDevice phyDev) {
