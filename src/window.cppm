@@ -1499,6 +1499,11 @@ export class window
             allocator_info.setInstance(instance.get());
             vma::VulkanFunctions functs{instance.getDispatch().vkGetInstanceProcAddr, device.getDispatch().vkGetDeviceProcAddr};
             allocator_info.setPVulkanFunctions(&functs);
+            // VMA reserves 256 MiB blocks on large heaps by default, so a shell
+            // using ~270 MiB held ~600 MiB, half of it empty. 64 MiB blocks keep
+            // the reserve close to use, which matters on 1-2 GiB handhelds;
+            // larger images get memory of their own as before.
+            allocator_info.setPreferredLargeHeapBlockSize(64ull * 1024 * 1024);
             allocator = vma::createAllocator(allocator_info);
             allocatorInitialized = true;
 
