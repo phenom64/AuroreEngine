@@ -213,9 +213,24 @@ export class resource_loader
             return f;
         }
 
+        // Empty sampled texture for loadTexture(), or a sized one for direct
+        // uploads. Colour images are sRGB; data images (normal maps, masks)
+        // stay linear.
+        [[nodiscard]] texture make_texture(texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(device, allocator, vk::ImageUsageFlagBits::eSampled, format_of(encoding));
+        }
+        [[nodiscard]] texture make_texture(int width, int height, texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(device, allocator, width, height, vk::ImageUsageFlagBits::eSampled, format_of(encoding));
+        }
+        // Drains the device before textures that may still be sampled are freed.
+        void wait_idle() const { device.waitIdle(); }
+
         vk::Device getDevice() const { return device; }
         vma::Allocator getAllocator() const { return allocator; }
     private:
+        static vk::Format format_of(texture_encoding encoding) {
+            return encoding == texture_encoding::linear ? vk::Format::eR8G8B8A8Unorm : vk::Format::eR8G8B8A8Srgb;
+        }
         vk::Device device;
         vma::Allocator allocator;
 
@@ -251,11 +266,6 @@ export class resource_loader
                 vma::AllocationCreateInfo alloc_info({}, vma::MemoryUsage::eCpuToGpu);
                 std::tie(stagingBuffer, allocation) = allocator.createBuffer(buffer_info, alloc_info);
             }
-
-            // Generated (LoaderFunction) textures decode into host memory before
-            // the staging copy. Allocate it per task so 16 MiB is not kept
-            // resident for the loader's lifetime after startup.
-            std::unique_ptr<uint8_t[]> cpuBuffer;
 
             spdlog::info("[Resource Loader {}]: Started", index);
             std::unique_lock<std::mutex> l(lock);
@@ -294,9 +304,7 @@ export class resource_loader
                     try {
                         if(task.type == LoadType::Texture)
                         {
-                            if(std::holds_alternative<LoaderFunction>(task.src))
-                                cpuBuffer = std::make_unique_for_overwrite<uint8_t[]>(stagingSize);
-                            okay = load_texture(index, task, lock, device, allocator, allocation, commandBuffer.get(), cpuBuffer.get(), stagingSize, stagingBuffer, stagingOwner);
+                            okay = load_texture(index, task, lock, device, allocator, allocation, commandBuffer.get(), nullptr, stagingSize, stagingBuffer, stagingOwner);
                         }
                         else if(task.type == LoadType::Model)
                         {
@@ -364,7 +372,6 @@ export class resource_loader
                         error = std::make_exception_ptr(std::runtime_error("Failed loading " + task.source_name()));
                     }
 
-                    cpuBuffer.reset();
                     task.state->store(loading_state::loaded, std::memory_order_release);
                     task.state->notify_all();
 
@@ -386,7 +393,7 @@ export class resource_loader
             spdlog::info("[Resource Loader {}]: Quit", index);
         }
 
-        constexpr static vk::DeviceSize stagingSize = 16*1024*1024;
+        constexpr static vk::DeviceSize stagingSize = 1*1024*1024;
 };
 
 }

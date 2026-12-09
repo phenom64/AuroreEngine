@@ -5,7 +5,12 @@
  */
 module;
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <limits>
+#include <ranges>
+#include <span>
 #include <vector>
 #include <stdexcept>
 
@@ -13,13 +18,12 @@ module;
 
 export module auroreengine:components.simple_renderer;
 
+import :rhi;
 import :shaders;
 import :texture;
 import :utils;
 
 import glm;
-import vulkan_hpp;
-import vma;
 
 namespace auroreengine {
 
@@ -56,119 +60,65 @@ export class simple_renderer {
         };
         using params = simple_params;
 
-        simple_renderer(vk::Device device, vma::Allocator allocator, vk::Extent2D frameSize, const gpu_features& features) :
-            device(device), allocator(allocator) { set_target_extent(frameSize); }
+        simple_renderer(rhi::Device& device, rhi::Extent2D frameSize) : device(&device) { set_target_extent(frameSize); }
         ~simple_renderer() = default;
 
         // Update coordinate conversion without rebuilding resident resources.
-        void set_target_extent(vk::Extent2D extent) {
+        void set_target_extent(rhi::Extent2D extent) {
             if (extent.width == 0 || extent.height == 0)
                 throw std::invalid_argument("Simple renderer target extent must be nonzero");
             frameSize = extent;
             aspectRatio = static_cast<double>(extent.width) / extent.height;
         }
 
-        void preload(const std::vector<vk::RenderPass>& renderPasses, vk::SampleCountFlagBits sampleCount,
-            vk::PipelineCache pipelineCache = {})
-        {
-            {
-                std::array<vk::PushConstantRange, 1> push_constant_ranges = {
-                    vk::PushConstantRange(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(params)),
-                };
-                vk::PipelineLayoutCreateInfo layout_info({}, {}, push_constant_ranges);
-                pipelineLayout = device.createPipelineLayoutUnique(layout_info);
-                debugName(device, pipelineLayout.get(), "Simple Renderer Pipeline Layout");
+        // Builds the pipeline (once) and compiles it for `passes` ahead of use.
+        void preload(std::span<const rhi::PassRef> passes) {
+            if(!pipeline) {
+                pipeline = device->create_pipeline({
+                    .vertex = shaders::simple_renderer::vert(),
+                    .fragment = shaders::simple_renderer::frag(),
+                    .vertex_bindings = {{.binding = 0, .stride = sizeof(vertex_data)}},
+                    .vertex_attributes = {
+                        {.location = 0, .format = rhi::VertexFormat::Float2, .offset = offsetof(vertex_data, position)},
+                        {.location = 1, .format = rhi::VertexFormat::Float4, .offset = offsetof(vertex_data, color)},
+                        {.location = 2, .format = rhi::VertexFormat::Float2, .offset = offsetof(vertex_data, tex_coords)},
+                    },
+                    .push_constant_size = sizeof(params),
+                    .blend = rhi::BlendState::alpha(),
+                    .debug_name = "Simple Renderer Pipeline",
+                });
             }
-            {
-                vk::UniqueShaderModule vertexShader = shaders::simple_renderer::vert(device);
-                vk::UniqueShaderModule fragmentShader = shaders::simple_renderer::frag(device);
-                std::array<vk::PipelineShaderStageCreateInfo, 2> shaders = {
-                    vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, vertexShader.get(), "main"),
-                    vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, fragmentShader.get(), "main")
-                };
-
-                vk::VertexInputBindingDescription binding(0, sizeof(vertex_data), vk::VertexInputRate::eVertex);
-                std::array attributes = {
-                    vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32Sfloat, offsetof(vertex_data, position)),
-                    vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(vertex_data, color)),
-                    vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32Sfloat, offsetof(vertex_data, tex_coords)),
-                };
-                vk::PipelineVertexInputStateCreateInfo vertex_input({}, binding, attributes);
-                vk::PipelineInputAssemblyStateCreateInfo input_assembly({}, vk::PrimitiveTopology::eTriangleList);
-                vk::PipelineTessellationStateCreateInfo tesselation({}, {});
-
-                vk::Viewport v{};
-                vk::Rect2D s{};
-                vk::PipelineViewportStateCreateInfo viewport({}, v, s);
-
-                vk::PipelineRasterizationStateCreateInfo rasterization({}, false, false, vk::PolygonMode::eFill, vk::CullModeFlagBits::eNone, vk::FrontFace::eCounterClockwise, false, 0.0f, 0.0f, 0.0f, 1.0f);
-                vk::PipelineMultisampleStateCreateInfo multisample({}, sampleCount);
-                vk::PipelineDepthStencilStateCreateInfo depthStencil({}, false, false);
-
-                vk::PipelineColorBlendAttachmentState attachment(true, vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
-                    vk::BlendFactor::eOne, vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
-                    vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
-                vk::PipelineColorBlendStateCreateInfo colorBlend({}, false, vk::LogicOp::eClear, attachment);
-
-                std::array<vk::DynamicState, 2> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-                vk::PipelineDynamicStateCreateInfo dynamic({}, dynamicStates);
-
-                vk::GraphicsPipelineCreateInfo info({},
-                    shaders, &vertex_input, &input_assembly, &tesselation, &viewport,
-                    &rasterization, &multisample, &depthStencil, &colorBlend, &dynamic,
-                    pipelineLayout.get(), renderPasses[0], 0, {}, {});
-                pipelines = createPipelines(device, pipelineCache, info, renderPasses, "Simple Renderer Pipeline");
-            }
+            pipeline.prepare(passes);
         }
 
-        void prepare(int frameCount) {
-            vertexBufferPointers.clear();
-            vertexBufferMappings.clear();
-            vertexBuffers.clear();
-            vertexBufferAllocations.clear();
-            vertexCounts.clear();
-            for(int i = 0; i < frameCount; i++) {
-                vk::BufferCreateInfo bufferInfo({}, sizeof(vertex_data)*vertexCount,
-                    vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eTransferDst, vk::SharingMode::eExclusive);
-                vma::AllocationCreateInfo allocationInfo({}, vma::MemoryUsage::eCpuToGpu);
-                auto [b, a] = allocator.createBufferUnique(bufferInfo, allocationInfo);
-                auto& mapping = vertexBufferMappings.emplace_back(allocator, a.get());
-                vertexBufferPointers.push_back(reinterpret_cast<vertex_data*>(mapping.get()));
-                vertexBuffers.push_back(std::move(b));
-                vertexBufferAllocations.push_back(std::move(a));
-                vertexCounts.push_back(0);
-            }
-        }
-
-        void renderGeneric(vk::CommandBuffer cmd, int frame, vk::RenderPass renderPass, std::ranges::range auto vertices, params p = {})
+        void renderGeneric(rhi::CommandList& cmd, std::ranges::range auto vertices, params p = {})
             requires(std::same_as<std::ranges::range_value_t<decltype(vertices)>, vertex_data>)
         {
-            const auto firstVertex = vertexCounts[frame];
-            std::copy(vertices.begin(), vertices.end(), vertexBufferPointers[frame]+vertexCounts[frame]);
-            allocator.flushAllocation(
-                vertexBufferAllocations[frame].get(),
-                static_cast<vk::DeviceSize>(firstVertex) * sizeof(vertex_data),
-                static_cast<vk::DeviceSize>(vertices.size()) * sizeof(vertex_data));
-
-            cmd.bindVertexBuffers(0, vertexBuffers[frame].get(), {0});
-            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipelines[renderPass].get());
-            cmd.pushConstants(pipelineLayout.get(), vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(params), &p);
-            cmd.draw(vertices.size(), 1, firstVertex, 0);
-
-            vertexCounts[frame] += vertices.size();
+            const auto count = static_cast<unsigned int>(std::ranges::size(vertices));
+            if(count == 0) return;
+            if(count > vertexCount) throw std::runtime_error("Simple renderer vertex budget exhausted");
+            cmd.bind_pipeline(pipeline);
+            if constexpr (std::ranges::contiguous_range<decltype(vertices)>) {
+                cmd.bind_vertex_data(0, std::ranges::data(vertices), sizeof(vertex_data) * count);
+            } else {
+                const std::vector<vertex_data> staged(std::ranges::begin(vertices), std::ranges::end(vertices));
+                cmd.bind_vertex_data(0, staged.data(), sizeof(vertex_data) * count);
+            }
+            cmd.push_constants(p);
+            cmd.draw(count);
         }
 
-        void renderQuad(vk::CommandBuffer cmd, int frame, vk::RenderPass renderPass, std::ranges::range auto vertices, params p = {})
+        void renderQuad(rhi::CommandList& cmd, std::ranges::range auto vertices, params p = {})
             requires(std::same_as<std::ranges::range_value_t<decltype(vertices)>, vertex_data>)
         {
             std::array<vertex_data, 6> quad = {
                 vertices[0], vertices[1], vertices[2],
                 vertices[1], vertices[3], vertices[2],
             };
-            renderGeneric(cmd, frame, renderPass, quad, p);
+            renderGeneric(cmd, quad, p);
         }
 
-        void renderRect(vk::CommandBuffer cmd, int frame, vk::RenderPass renderPass, glm::vec2 position, glm::vec2 size, glm::vec4 color, params p = {}) {
+        void renderRect(rhi::CommandList& cmd, glm::vec2 position, glm::vec2 size, glm::vec4 color, params p = {}) {
             std::array vertices = {
                 vertex_data{position + glm::vec2(0.0f, 0.0f), color, glm::vec2(0.0f, 0.0f)},
                 vertex_data{position + glm::vec2(size.x, 0.0f), color, glm::vec2(1.0f, 0.0f)},
@@ -181,28 +131,15 @@ export class simple_renderer {
             if((p.radius_px > 0.0f || p.edge_falloff_px != 0.0f) && p.size_px.x <= 0.0f) {
                 p.size_px = {size.x * static_cast<float>(frameSize.width), size.y * static_cast<float>(frameSize.height)};
             }
-            renderQuad(cmd, frame, renderPass, vertices, p);
-        }
-
-        void finish(int frame) {
-            vertexCounts[frame] = 0;
+            renderQuad(cmd, vertices, p);
         }
     private:
         constexpr static unsigned int vertexCount = 4096;
 
-        vk::Device device;
-        vma::Allocator allocator;
-        vk::Extent2D frameSize;
+        rhi::Device* device;
+        rhi::Extent2D frameSize;
         double aspectRatio;
-
-        std::vector<vma::UniqueBuffer> vertexBuffers;
-        std::vector<vma::UniqueAllocation> vertexBufferAllocations;
-        std::vector<vma::MemoryMapping> vertexBufferMappings;
-        std::vector<vertex_data*> vertexBufferPointers;
-        std::vector<unsigned int> vertexCounts;
-
-        vk::UniquePipelineLayout pipelineLayout;
-        UniquePipelineMap pipelines;
+        rhi::Pipeline pipeline;
 };
 
 }

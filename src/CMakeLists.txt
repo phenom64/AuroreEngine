@@ -17,6 +17,10 @@ set(MODULE_SOURCES
   model.cppm
   phase.cppm
   resource_loader.cppm
+  rhi/types.cppm
+  rhi/rhi.cppm
+  services/backdrop_blur.cppm
+  services/video_surface.cppm
   shaders.cppm
   texture.cppm
   utils.cppm
@@ -46,9 +50,8 @@ add_library(auroreengine ${SOURCES})
 if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
    AUROREENGINE_STABLE_CLANG_MODULE_OPTIMIZATION)
   # Clang 22's Windows frontend intermittently crashes in the O3 inliner on
-  # standard-library-heavy module interface units. The final application still
-  # optimizes its consumers; keep engine BMI/object generation deterministic.
-  target_compile_options(auroreengine PRIVATE $<$<CONFIG:Release>:-O0>)
+  # standard-library-heavy module interface units; O2 stays stable and fast.
+  target_compile_options(auroreengine PRIVATE $<$<CONFIG:Release>:-O2>)
 endif()
 target_sources(auroreengine PUBLIC
   FILE_SET CXX_MODULES
@@ -63,6 +66,8 @@ target_link_libraries(auroreengine PUBLIC
   ${PROJECT_NAME}_vmaModule
 )
 target_link_libraries(auroreengine PUBLIC Freetype::Freetype)
+
+target_compile_definitions(auroreengine PUBLIC AUROREENGINE_BACKEND_${AUROREENGINE_BACKEND}=1)
 
 add_dependencies(auroreengine ${PROJECT_NAME}_shaders)
 target_compile_options(auroreengine PRIVATE --embed-dir=${CMAKE_CURRENT_BINARY_DIR}/../)

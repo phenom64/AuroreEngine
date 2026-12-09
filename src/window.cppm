@@ -5,6 +5,8 @@
  */
 module;
 
+#include <atomic>
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <termios.h>
 #include <unistd.h> // For STDIN_FILENO
@@ -64,6 +66,7 @@ module;
 export module auroreengine:window;
 
 import :resource_loader;
+import :rhi;
 import :phase;
 import :input;
 import :utils;
@@ -73,6 +76,10 @@ import vulkan_hpp;
 import vma;
 
 namespace auroreengine {
+
+namespace { std::atomic<std::uint64_t> validation_error_count{0}; }
+// Validation-layer errors reported since start (0 when validation is off).
+export std::uint64_t vulkan_validation_errors() noexcept { return validation_error_count.load(); }
 
 static vk::Bool32 debugCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
@@ -91,6 +98,7 @@ static vk::Bool32 debugCallback(
     switch(severity)
     {
         case vk::DebugUtilsMessageSeverityFlagBitsEXT::eError:
+            ++validation_error_count;
             spdlog::error("[Vulkan Validation] {}", pCallbackData->pMessage);
             break;
         case vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo:
@@ -148,9 +156,9 @@ export struct window_config {
     std::optional<std::string> device_name;
     std::optional<std::string> device_uuid;
 
-    vk::PresentModeKHR preferredPresentMode = vk::PresentModeKHR::eFifoRelaxed;
+    rhi::PresentMode preferredPresentMode = rhi::PresentMode::FifoRelaxed;
     int fpsLimit = -1;
-    vk::SampleCountFlagBits sampleCount = vk::SampleCountFlagBits::e1;
+    rhi::SampleCount sampleCount = rhi::SampleCount::e1;
     bool profileFrames = false;
     uint64_t profileFrameInterval = 120;
 
@@ -163,7 +171,7 @@ export struct window_config {
 export struct OffscreenFrame {
     std::span<const std::uint8_t> bytes;
     std::uint32_t width{},height{},row_stride{};
-    vk::Format format{vk::Format::eB8G8R8A8Srgb};
+    rhi::PixelFormat format{rhi::PixelFormat::BGRA8Srgb};
 };
 
 static std::filesystem::path env_path(const char* name) {
@@ -208,6 +216,54 @@ static bool env_truthy(const char* name) {
     }
     std::string_view sv{value};
     return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
+}
+
+// Description of a graphics device for system-information screens.
+export struct graphics_device_info {
+    std::string name;
+    std::string backend;            // "Vulkan"
+    std::string api_version;        // "1.3.280"
+    std::string driver_version;     // vendor-formatted
+    std::uint32_t driver_version_code{};
+    bool discrete{};
+    std::uint64_t local_memory_bytes{};
+    std::vector<int> sample_counts; // supported colour MSAA levels
+};
+export struct graphics_probe {
+    std::string loader_version;
+    std::vector<graphics_device_info> devices;
+};
+
+namespace detail {
+inline std::string vk_version_string(std::uint32_t v) {
+    return std::to_string(vk::apiVersionMajor(v)) + "." + std::to_string(vk::apiVersionMinor(v)) + "." + std::to_string(vk::apiVersionPatch(v));
+}
+inline std::string driver_version_string(std::uint32_t vendor, std::uint32_t version) {
+    if(vendor == 0x10DE) // NVIDIA
+        return std::to_string(version >> 22) + "." + std::to_string((version >> 14) & 0xFF) + "." + std::to_string((version >> 6) & 0xFF);
+#ifdef _WIN32
+    if(vendor == 0x8086) // Intel on Windows
+        return std::to_string(version >> 14) + "." + std::to_string(version & 0x3FFF);
+#endif
+    return vk_version_string(version);
+}
+inline graphics_device_info describe_device(vk::PhysicalDevice device) {
+    const auto properties = device.getProperties();
+    const auto memory = device.getMemoryProperties();
+    graphics_device_info info;
+    info.name = properties.deviceName.data();
+    info.backend = "Vulkan";
+    info.api_version = vk_version_string(properties.apiVersion);
+    info.driver_version = driver_version_string(properties.vendorID, properties.driverVersion);
+    info.driver_version_code = properties.driverVersion;
+    info.discrete = properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+    for(std::uint32_t i = 0; i < memory.memoryHeapCount; ++i)
+        if(memory.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) info.local_memory_bytes += memory.memoryHeaps[i].size;
+    const auto samples = static_cast<std::uint32_t>(properties.limits.framebufferColorSampleCounts);
+    for(std::uint32_t count = 1; count <= 64; count <<= 1)
+        if(samples & count) info.sample_counts.push_back(static_cast<int>(count));
+    return info;
+}
 }
 
 export class window
@@ -255,6 +311,8 @@ export class window
             }
             current_renderer.reset();
             loader.reset();
+            drain_retired_resources(true);
+            rhiDevice.reset();
 
             offscreenSink = {};
             normalPresentation.reset();
@@ -398,19 +456,96 @@ export class window
             std::scoped_lock queueGuard(queueLock);
             graphicsQueue.submit(info, fence);
         }
+        // Backend-neutral device: buffers, textures, targets, pipelines.
+        rhi::Device& rhi() {
+            if(!rhiDevice) throw std::logic_error("window::rhi() before graphics initialization");
+            return *rhiDevice;
+        }
+
         void waitIdle() {
             if(loader) loader->waitIdle();
-            std::scoped_lock queueGuard(queueLock);
-            if(device) device->waitIdle();
+            {
+                std::scoped_lock queueGuard(queueLock);
+                if(device) device->waitIdle();
+            }
+            drain_retired_resources(true);
+        }
+
+        // Defer destruction of GPU resources until all currently in-flight frames
+        // have passed their fence, avoiding UI-thread vkDeviceWaitIdle stalls.
+        void retire_after_flight(std::shared_ptr<void> resource) {
+            if(!resource) return;
+            std::scoped_lock guard(retiredLock);
+            retiredResources.push_back({
+                totalFrameNumber + static_cast<uint64_t>(MAX_FRAMES_IN_FLIGHT) + 1u,
+                std::move(resource)
+            });
+        }
+
+        template<class T>
+        void retire_after_flight(std::unique_ptr<T> resource) {
+            if(!resource) return;
+            retire_after_flight(std::shared_ptr<void>(std::move(resource)));
+        }
+
+        void drain_retired_resources(bool force = false) {
+            std::vector<std::shared_ptr<void>> toRelease;
+            {
+                std::scoped_lock guard(retiredLock);
+                if(retiredResources.empty()) return;
+                if(force) {
+                    toRelease.reserve(retiredResources.size());
+                    for(auto& item : retiredResources) toRelease.push_back(std::move(item.holder));
+                    retiredResources.clear();
+                } else {
+                    auto it = std::remove_if(retiredResources.begin(), retiredResources.end(), [&](RetiredResource& item) {
+                        if(totalFrameNumber >= item.retireFrame) {
+                            toRelease.push_back(std::move(item.holder));
+                            return true;
+                        }
+                        return false;
+                    });
+                    retiredResources.erase(it, retiredResources.end());
+                }
+            }
         }
 
         [[nodiscard]] bool offscreen_presentation_active() const noexcept {
             return offscreenPresentation;
         }
+        [[nodiscard]] graphics_device_info graphics_device() const { return detail::describe_device(physicalDevice); }
+
+        // Enumerates graphics devices without opening a window (CLI system
+        // information). Throws std::runtime_error when the API is unavailable.
+        static graphics_probe probe_graphics_devices() {
+            if(sdl::vk::LoadLoader(nullptr) != 0)
+                throw std::runtime_error(std::string("Vulkan is unavailable: ") + sdl::GetError());
+            struct unload { ~unload() { sdl::vk::UnloadLoader(); } } guard;
+            const auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(sdl::vk::GetVkGetInstanceProcAddr());
+            if(!proc) throw std::runtime_error("vkGetInstanceProcAddr is missing");
+            VULKAN_HPP_DEFAULT_DISPATCHER.init(proc);
+            graphics_probe probe;
+            probe.loader_version = detail::vk_version_string(vk::enumerateInstanceVersion());
+            const auto app = vk::ApplicationInfo().setPApplicationName("AuroreEngine probe").setApiVersion(vk::makeApiVersion(0, 1, 2, 0));
+            const auto instance = vk::createInstanceUnique(vk::InstanceCreateInfo().setPApplicationInfo(&app));
+            VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
+            for(const auto& device : instance->enumeratePhysicalDevices())
+                probe.devices.push_back(detail::describe_device(device));
+            return probe;
+        }
+
+        // Whether the active GPU can render colour attachments at `samples`.
+        [[nodiscard]] bool supports_sample_count(rhi::SampleCount samples) const {
+            return static_cast<bool>(physicalDevice.getProperties().limits.framebufferColorSampleCounts & rhi::interop::to_vk(samples));
+        }
 
         // Invoke before loop() or from phase::after_events(), never render() or
         // the frame sink. Re-entry replaces only the sink extent/callback and
         // keeps the original surface swapchain retained for eventual restore.
+        void begin_offscreen_presentation(rhi::Extent2D extent,
+            std::function<void(const OffscreenFrame&)> sink) {
+            begin_offscreen_presentation(vk::Extent2D{extent.width, extent.height}, std::move(sink));
+        }
         void begin_offscreen_presentation(vk::Extent2D extent,
             std::function<void(const OffscreenFrame&)> sink) {
             requirePresentationOwner();
@@ -567,6 +702,8 @@ export class window
                     if(offscreenPresentation)throw std::runtime_error("Offscreen render fence wait failed: "+vk::to_string(r));
                     spdlog::error("Waiting for inFlightFences[{}] failed with result {}", currentFrame, vk::to_string(r));
                 }
+                drain_retired_resources(false);
+                if(rhiDevice) rhiDevice->begin_frame(static_cast<std::uint32_t>(currentFrame));
                 afterFence = std::chrono::steady_clock::now();
 
                 if(swapchainDirty && !offscreenPresentation && !config.headless && !config.workaround_no_swapchain) {
@@ -594,7 +731,7 @@ export class window
                             if(r!=vk::Result::eSuccess)
                                 throw std::runtime_error("Offscreen GPU readback failed: "+vk::to_string(r));
                             offscreenSink(OffscreenFrame{std::span<const std::uint8_t>{offscreenPixels.data(),bytes},
-                                swapchainExtent.width,swapchainExtent.height,swapchainExtent.width*4,swapchainFormat.format});
+                                swapchainExtent.width,swapchainExtent.height,swapchainExtent.width*4,rhi::interop::from_vk(swapchainFormat.format)});
                         } else if(!config.headless_output_dir.empty() || config.headless_terminal || config.workaround_no_swapchain) {
                             const std::size_t readbackBytes = static_cast<std::size_t>(swapchainExtent.width) * swapchainExtent.height * 4;
                             if(offscreenPixels.size() < readbackBytes) offscreenPixels.resize(readbackBytes);
@@ -788,7 +925,7 @@ export class window
             }
 
             auto presentModeIt = std::ranges::find_if(swapchainSupport.presentModes, [this](auto p){
-                return p == config.preferredPresentMode;
+                return p == rhi::interop::to_vk(config.preferredPresentMode);
             });
             swapchainPresentMode = presentModeIt == swapchainSupport.presentModes.end() ? swapchainSupport.presentModes[0] : *presentModeIt;
             const auto nextExtent = chooseSwapchainExtent(swapchainSupport.capabilities);
@@ -953,6 +1090,7 @@ export class window
         std::vector<vk::Fence> inFlightFences;
 
         vk::UniquePipelineCache pipelineCache;
+        std::unique_ptr<rhi::Device> rhiDevice;
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point lastFrame;
@@ -970,6 +1108,12 @@ export class window
         bool allocatorInitialized = false;
         std::recursive_mutex renderLock{};
         std::recursive_mutex queueLock{};
+        struct RetiredResource {
+            uint64_t retireFrame{};
+            std::shared_ptr<void> holder;
+        };
+        std::mutex retiredLock{};
+        std::vector<RetiredResource> retiredResources;
 
         struct sdl_controller_closer {
             void operator()(sdl::GameController* ptr) const {
@@ -1364,30 +1508,19 @@ export class window
             spdlog::info("Using video device {} of type {}", std::string{deviceProperties.deviceName}, vk::to_string(deviceProperties.deviceType));
 
             vk::SampleCountFlags supportedSamples = deviceProperties.limits.framebufferColorSampleCounts;
-            if(!(supportedSamples & config.sampleCount)) {
-                spdlog::warn("Sample count {} not supported, searching for closest match", vk::to_string(config.sampleCount));
-                constexpr std::array<vk::SampleCountFlagBits, 7> sampleCounts = {
-                    vk::SampleCountFlagBits::e1,
-                    vk::SampleCountFlagBits::e2,
-                    vk::SampleCountFlagBits::e4,
-                    vk::SampleCountFlagBits::e8,
-                    vk::SampleCountFlagBits::e16,
-                    vk::SampleCountFlagBits::e32,
-                    vk::SampleCountFlagBits::e64,
-                };
-                int index = std::distance(sampleCounts.begin(), std::ranges::find(sampleCounts, config.sampleCount));
-                for(int i=1; i<8; i++)
+            if(!(supportedSamples & rhi::interop::to_vk(config.sampleCount))) {
+                spdlog::warn("Sample count {} not supported, searching for closest match", static_cast<int>(config.sampleCount));
+                constexpr std::array sampleCounts{rhi::SampleCount::e1, rhi::SampleCount::e2, rhi::SampleCount::e4, rhi::SampleCount::e8};
+                const int index = static_cast<int>(std::distance(sampleCounts.begin(), std::ranges::find(sampleCounts, config.sampleCount)));
+                for(int i=1; i<static_cast<int>(sampleCounts.size()); i++)
                 {
-                    if(index+i < sampleCounts.size() && (supportedSamples & sampleCounts[index+i]))
-                    {
-                        config.sampleCount = sampleCounts[index+i];
-                        spdlog::warn("Using sample count {}", vk::to_string(config.sampleCount));
-                        break;
-                    }
-                    if(index-i >= 0 && (supportedSamples & sampleCounts[index-i]))
-                    {
-                        config.sampleCount = sampleCounts[index-i];
-                        spdlog::warn("Using sample count {}", vk::to_string(config.sampleCount));
+                    const auto supported = [&](int at) {
+                        return at >= 0 && at < static_cast<int>(sampleCounts.size()) && (supportedSamples & rhi::interop::to_vk(sampleCounts[at]));
+                    };
+                    const int pick = supported(index+i) ? index+i : supported(index-i) ? index-i : -1;
+                    if(pick >= 0) {
+                        config.sampleCount = sampleCounts[pick];
+                        spdlog::warn("Using sample count {}", static_cast<int>(config.sampleCount));
                         break;
                     }
                 }
@@ -1606,6 +1739,8 @@ export class window
                     pipelineCache = device->createPipelineCacheUnique(cache_info);
                 }
             }
+            rhiDevice = std::make_unique<rhi::Device>(physicalDevice, device.get(), allocator,
+                pipelineCache.get(), static_cast<std::uint32_t>(MAX_FRAMES_IN_FLIGHT));
         }
 
         int rateDeviceSuitability(vk::PhysicalDevice phyDev) {

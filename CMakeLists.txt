@@ -33,6 +33,13 @@ option(AUROREENGINE_BUILD_RENDER_TESTS "Expose opt-in headless Vulkan rendering 
 option(AUROREENGINE_STABLE_CLANG_MODULE_OPTIMIZATION
   "Use the stable optimization tier for Clang C++ modules on Windows" ON)
 
+set(AUROREENGINE_BACKEND "VULKAN" CACHE STRING "Graphics backend: VULKAN or GLES32")
+set_property(CACHE AUROREENGINE_BACKEND PROPERTY STRINGS VULKAN GLES32)
+if(NOT AUROREENGINE_BACKEND MATCHES "^(VULKAN|GLES32)$")
+  message(FATAL_ERROR "AUROREENGINE_BACKEND must be VULKAN or GLES32 (got '${AUROREENGINE_BACKEND}')")
+endif()
+message(STATUS "auroreengine: graphics backend ${AUROREENGINE_BACKEND}")
+
 if(AUROREENGINE_BUILD_WITH_POSIX_THREADS AND NOT WIN32)
   add_compile_options(-pthread)
 endif()

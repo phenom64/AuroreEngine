@@ -22,6 +22,8 @@ import spdlog;
 
 namespace auroreengine {
 
+export enum class texture_encoding { srgb, linear };
+
 export struct texture
 {
     texture(vk::Device device, vma::Allocator allocator, int width, int height,
@@ -36,7 +38,9 @@ export struct texture
             sampleCount, vk::ImageTiling::eOptimal,
             usage | (transfer?vk::ImageUsageFlagBits::eTransferDst:vk::ImageUsageFlagBits{}),
             vk::SharingMode::eExclusive);
-        if(aspects==vk::ImageAspectFlagBits::eColor && (format==vk::Format::eR8G8B8A8Unorm||format==vk::Format::eR8G8B8A8Srgb||format==vk::Format::eB8G8R8A8Unorm||format==vk::Format::eB8G8R8A8Srgb)) image_info.flags|=vk::ImageCreateFlagBits::eMutableFormat;
+        const bool needs_format_aliasing =
+            static_cast<bool>(usage & (vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage));
+        if(needs_format_aliasing && aspects==vk::ImageAspectFlagBits::eColor && (format==vk::Format::eR8G8B8A8Unorm||format==vk::Format::eR8G8B8A8Srgb||format==vk::Format::eB8G8R8A8Unorm||format==vk::Format::eB8G8R8A8Srgb)) image_info.flags|=vk::ImageCreateFlagBits::eMutableFormat;
         vma::AllocationCreateInfo alloc_info({}, vma::MemoryUsage::eGpuOnly);
         std::tie(image, allocation) = allocator.createImage(image_info, alloc_info);
 
@@ -114,6 +118,7 @@ export struct texture
         debugName(device, image, name+" Image");
         debugName(device, imageView.get(), name+" Image View");
     }
+    vk::Format format() const { return view_info.format; }
     double aspectRatio() {
         return static_cast<double>(width)/height;
     }

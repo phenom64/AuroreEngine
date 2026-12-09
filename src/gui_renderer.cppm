@@ -17,24 +17,24 @@ export module auroreengine:gui_renderer;
 import :components.font_renderer;
 import :components.image_renderer;
 import :components.simple_renderer;
+import :rhi;
 
 import glm;
-import vulkan_hpp;
 
 namespace auroreengine {
 
 export class gui_renderer {
     public:
-        gui_renderer(vk::CommandBuffer commandBuffer, int frame, vk::RenderPass renderPass,
-            vk::Extent2D frameSize,
+        // `commands` records inside the pass everything is drawn into.
+        gui_renderer(rhi::CommandList commands, int frame, rhi::Extent2D frameSize,
             font_renderer* fontRenderer, image_renderer* imageRenderer, simple_renderer* simpleRenderer)
             :
-            commandBuffer(commandBuffer), frame(frame), renderPass(renderPass),
             frame_size(frameSize), aspect_ratio(static_cast<double>(frameSize.width) / frameSize.height),
-            font_renderer(fontRenderer), image_renderer(imageRenderer), simple_renderer(simpleRenderer)
+            font_renderer(fontRenderer), image_renderer(imageRenderer), simple_renderer(simpleRenderer),
+            commands_(commands), frame(frame)
         {}
 
-        const vk::Extent2D frame_size;
+        const rhi::Extent2D frame_size;
         const double aspect_ratio;
         // Per-context theme typography. Fresh contexts and reset() use neutral
         // defaults so ordinary rectangles/images and existing callers are unchanged.
@@ -66,29 +66,22 @@ export class gui_renderer {
         }
 
         void set_clip(float x, float y, float width, float height) {
-            vk::Rect2D scissor{
-                vk::Offset2D{static_cast<int32_t>(x*frame_size.width), static_cast<int32_t>(y*frame_size.height)},
-                vk::Extent2D{static_cast<uint32_t>(width*frame_size.width), static_cast<uint32_t>(height*frame_size.height)}
-            };
-            commandBuffer.setScissor(0, scissor);
+            set_clip(rhi::Rect2D{
+                rhi::Offset2D{static_cast<int32_t>(x*frame_size.width), static_cast<int32_t>(y*frame_size.height)},
+                rhi::Extent2D{static_cast<uint32_t>(width*frame_size.width), static_cast<uint32_t>(height*frame_size.height)}
+            });
         }
-        void set_clip(vk::Rect2D scissor) {
-            commandBuffer.setScissor(0, scissor);
+        void set_clip(rhi::Rect2D scissor) {
+            commands_.set_scissor(scissor);
         }
         void reset_clip() {
-            vk::Rect2D scissor{
-                vk::Offset2D{0, 0},
-                frame_size
-            };
-            commandBuffer.setScissor(0, scissor);
+            commands_.set_scissor(rhi::Rect2D{{0, 0}, frame_size});
         }
 
         // Zoom helpers: apply a temporary viewport/scissor scale centered on screen
         void push_zoom(float scale) {
             scale = std::clamp(scale, 0.1f, 1.0f);
-            vk::Viewport vp(0.0f, 0.0f,
-                static_cast<float>(frame_size.width),
-                static_cast<float>(frame_size.height), 0.0f, 1.0f);
+            auto vp = rhi::Viewport::full(frame_size);
             float nw = vp.width * scale;
             float nh = vp.height * scale;
             vp.x = (vp.width - nw) * 0.5f;
@@ -96,30 +89,23 @@ export class gui_renderer {
             vp.width = nw;
             vp.height = nh;
             viewport_stack.push_back(vp);
-            commandBuffer.setViewport(0, vp);
+            commands_.set_viewport(vp);
 
-            vk::Rect2D scissor({0,0}, frame_size);
+            rhi::Rect2D scissor{{0,0}, frame_size};
             scissor.offset.x = static_cast<int32_t>(vp.x);
             scissor.offset.y = static_cast<int32_t>(vp.y);
             scissor.extent.width  = static_cast<uint32_t>(vp.width);
             scissor.extent.height = static_cast<uint32_t>(vp.height);
             scissor_stack.push_back(scissor);
-            commandBuffer.setScissor(0, scissor);
+            commands_.set_scissor(scissor);
         }
         void pop_zoom() {
             if(!viewport_stack.empty()) viewport_stack.pop_back();
             if(!scissor_stack.empty()) scissor_stack.pop_back();
             // Restore to previous or full
-            if(!viewport_stack.empty()) {
-                commandBuffer.setViewport(0, viewport_stack.back());
-            } else {
-                vk::Viewport vp(0.0f, 0.0f,
-                    static_cast<float>(frame_size.width),
-                    static_cast<float>(frame_size.height), 0.0f, 1.0f);
-                commandBuffer.setViewport(0, vp);
-            }
+            commands_.set_viewport(viewport_stack.empty() ? rhi::Viewport::full(frame_size) : viewport_stack.back());
             if(!scissor_stack.empty()) {
-                commandBuffer.setScissor(0, scissor_stack.back());
+                commands_.set_scissor(scissor_stack.back());
             } else {
                 reset_clip();
             }
@@ -137,7 +123,7 @@ export class gui_renderer {
                     y -= size.y / 2.0f;
             }
             apply_view();
-            font_renderer->renderText(commandBuffer, frame, renderPass, text, x, y,
+            font_renderer->renderText(commands_, text, x, y,
                 scale*effective_text_scale(), color*text_color*this->color);
         }
         // Pixel font sizes and a baseline anchor avoid guessed line-height
@@ -151,7 +137,7 @@ export class gui_renderer {
             apply_view();
             const bool fading=opacity_gradient!=glm::vec3(1);
             const glm::vec4 bounds=fading?glm::vec4(nx*frame_size.width,nx*frame_size.width+font_renderer->measureText(text,scale*0.5f).x*frame_size.width,0.08f,0.50f):glm::vec4(0);
-            font_renderer->renderText(commandBuffer,frame,renderPass,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.92f));
+            font_renderer->renderText(commands_,text,nx,ny,scale,tint*text_color*color,shadow,glow,bounds,glm::vec4(opacity_gradient,0.92f));
         }
         float text_width_pixels(std::string_view text,float pixels) const {
             return font_renderer->measureText(text,pixels/static_cast<float>(frame_size.height)*font_renderer->emScale()*0.5f).x*frame_size.width;
@@ -168,7 +154,7 @@ export class gui_renderer {
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0))
         {
             apply_view();
-            image_renderer->renderImage(commandBuffer, frame, renderPass, texture, x, y, scaleX, scaleY, color*this->color);
+            image_renderer->renderImage(commands_, texture, x, y, scaleX, scaleY, color*this->color);
         }
         // Explicit screen-space mesh geometry, including perspective-correct
         // UVs, vertex tint, optional additive blending and depth testing.
@@ -177,18 +163,18 @@ export class gui_renderer {
             std::span<const auroreengine::image_renderer::textured_vertex> vertices,
             bool additive=false,bool depth=false) {
             apply_view();
-            image_renderer->renderTexturedTriangles(commandBuffer,frame,renderPass,image,vertices,color,additive,depth);
+            image_renderer->renderTexturedTriangles(commands_,image,vertices,color,additive,depth);
         }
-        void draw_textured_triangles(vk::ImageView image,
+        void draw_textured_triangles(rhi::TextureRef image,
             std::span<const auroreengine::image_renderer::textured_vertex> vertices,
             bool additive=false,bool depth=false) {
             apply_view();
-            image_renderer->renderTexturedTriangles(commandBuffer,frame,renderPass,image,vertices,color,additive,depth);
+            image_renderer->renderTexturedTriangles(commands_,image,vertices,color,additive,depth);
         }
 
         void draw_glass_frame(float x,float y,float width,float height,float opacity=1) {
             // Respect the inherited colour stack so fades hide the frame too.
-            apply_view();image_renderer->renderGlassFrame(commandBuffer,frame,renderPass,x,y,width,height,opacity*color.a);
+            apply_view();image_renderer->renderGlassFrame(commands_,x,y,width,height,opacity*color.a);
         }
         void draw_image_a(const texture& texture, float x, float y, float scaleX = 1.0f, float scaleY = 1.0f,
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0), bool center = true)
@@ -205,7 +191,7 @@ export class gui_renderer {
                 scaleX *= static_cast<float>(texture.width) / texture.height;
             }
             apply_view();
-            image_renderer->renderImage(commandBuffer, frame, renderPass, texture, x, y, scaleX, scaleY, color*this->color);
+            image_renderer->renderImage(commands_, texture, x, y, scaleX, scaleY, color*this->color);
         }
         // xmb-web-inspired translucent glass pass for icons. The texture passed
         // here should be the imported icon normal map when available; the
@@ -215,25 +201,25 @@ export class gui_renderer {
         {
             if(!texture.loaded) return;
             apply_view();
-            image_renderer->renderImageGlass(commandBuffer, frame, renderPass, texture.imageView.get(), x, y, scaleX, scaleY, color*this->color);
+            image_renderer->renderImageGlass(commands_, rhi::texture_ref(texture), x, y, scaleX, scaleY, color*this->color);
         }
-        void draw_image(vk::ImageView view, float x, float y, float scaleX = 1.0f, float scaleY = 1.0f,
+        void draw_image(rhi::TextureRef view, float x, float y, float scaleX = 1.0f, float scaleY = 1.0f,
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0))
         {
             apply_view();
-            image_renderer->renderImage(commandBuffer, frame, renderPass, view, x, y, scaleX, scaleY, color*this->color);
+            image_renderer->renderImage(commands_, view, x, y, scaleX, scaleY, color*this->color);
         }
         void draw_image_sized(const texture& texture, float x, float y, int width = -1, int height = -1,
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0))
         {
             apply_view();
-            image_renderer->renderImageSized(commandBuffer, frame, renderPass, texture, x, y, width, height, color*this->color);
+            image_renderer->renderImageSized(commands_, texture, x, y, width, height, color*this->color);
         }
-        void draw_image_sized(vk::ImageView view, float x, float y, int width, int height,
+        void draw_image_sized(rhi::TextureRef view, float x, float y, int width, int height,
             glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0))
         {
             apply_view();
-            image_renderer->renderImageSized(commandBuffer, frame, renderPass, view, x, y, width, height, color*this->color);
+            image_renderer->renderImageSized(commands_, view, x, y, width, height, color*this->color);
         }
 
         void draw_generic(std::ranges::range auto vertices, simple_renderer::params p = {})
@@ -247,8 +233,7 @@ export class gui_renderer {
             if(color.r == 1.0F && color.g == 1.0F &&
                color.b == 1.0F && color.a == 1.0F) {
                 apply_view();
-                simple_renderer->renderGeneric(
-                    commandBuffer, frame, renderPass, vertices, p);
+                simple_renderer->renderGeneric(commands_, vertices, p);
                 return;
             }
             std::vector<simple_renderer::vertex_data> vertices_vector(vertices.begin(), vertices.end());
@@ -256,21 +241,29 @@ export class gui_renderer {
                 v.color *= color;
             }
             apply_view();
-            simple_renderer->renderGeneric(commandBuffer, frame, renderPass, vertices_vector, p);
+            simple_renderer->renderGeneric(commands_, vertices_vector, p);
         }
         void draw_quad(std::ranges::range auto vertices, simple_renderer::params p = {})
             requires(std::same_as<std::ranges::range_value_t<decltype(vertices)>, simple_renderer::vertex_data>)
         {
-            std::vector<simple_renderer::vertex_data> vertices_vector(vertices.begin(), vertices.end());
-            for(auto& v : vertices_vector) {
-                v.color *= color;
+            if(color.r == 1.0F && color.g == 1.0F &&
+               color.b == 1.0F && color.a == 1.0F) {
+                apply_view();
+                simple_renderer->renderQuad(commands_, vertices, p);
+                return;
+            }
+            std::array<simple_renderer::vertex_data, 4> quad{};
+            auto it = std::ranges::begin(vertices);
+            for(std::size_t i = 0; i < 4; ++i, ++it) {
+                quad[i] = *it;
+                quad[i].color *= color;
             }
             apply_view();
-            simple_renderer->renderQuad(commandBuffer, frame, renderPass, vertices_vector, p);
+            simple_renderer->renderQuad(commands_, quad, p);
         }
         void draw_rect(glm::vec2 position, glm::vec2 size, glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0), simple_renderer::params p = {}) {
             apply_view();
-            simple_renderer->renderRect(commandBuffer, frame, renderPass, position, size, color*this->color, p);
+            simple_renderer->renderRect(commands_, position, size, color*this->color, p);
         }
 
         void reset() {
@@ -289,38 +282,35 @@ export class gui_renderer {
         simple_renderer* get_simple_renderer() {
             return simple_renderer;
         }
-        vk::CommandBuffer get_command_buffer() {
-            return commandBuffer;
+        // The command list everything here records into.
+        rhi::CommandList& commands() {
+            return commands_;
         }
         int get_frame() {
             return frame;
-        }
-        vk::RenderPass get_render_pass() {
-            return renderPass;
         }
     private:
         float effective_text_scale() const { return std::isfinite(text_scale) && text_scale>0.0f?text_scale:1.0f; }
         void apply_view() {
             if(!viewport_stack.empty()) {
-                commandBuffer.setViewport(0, viewport_stack.back());
+                commands_.set_viewport(viewport_stack.back());
             }
             if(!scissor_stack.empty()) {
-                commandBuffer.setScissor(0, scissor_stack.back());
+                commands_.set_scissor(scissor_stack.back());
             }
         }
         font_renderer* font_renderer;
         image_renderer* image_renderer;
         simple_renderer* simple_renderer;
 
-        vk::CommandBuffer commandBuffer;
+        rhi::CommandList commands_;
         int frame;
-        vk::RenderPass renderPass;
 
         glm::vec4 color = glm::vec4(1.0f);
         std::vector<glm::vec4> color_stack;
 
-        std::vector<vk::Viewport> viewport_stack;
-        std::vector<vk::Rect2D> scissor_stack;
+        std::vector<rhi::Viewport> viewport_stack;
+        std::vector<rhi::Rect2D> scissor_stack;
 };
 
 }

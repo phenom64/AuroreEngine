@@ -200,17 +200,11 @@ namespace auroreengine {
                 if(raw->data.size()<layout.bytes)throw std::invalid_argument("RAW image data is shorter than its native texture");
                 ensure_staging(layout.bytes);upload_to_allocation(allocator,allocation,raw->data.data(),layout.bytes);
             }else {
-                const bool dedicated=layout.bytes>stagingSize;ensure_staging(layout.bytes);
-                if(dedicated) {
-                    write_to_allocation(allocator,allocation,layout.bytes,[&](auto destination) {
-                        std::fill(destination.begin(),destination.end(),0);
-                        std::get<LoaderFunction>(task.src)(destination.data(),destination.size());
-                    });
-                }else {
-                    std::fill(decodeBuffer,decodeBuffer+layout.bytes,0);
-                    std::get<LoaderFunction>(task.src)(decodeBuffer,stagingSize);
-                    upload_to_allocation(allocator,allocation,decodeBuffer,layout.bytes);
-                }
+                ensure_staging(layout.bytes);
+                write_to_allocation(allocator,allocation,layout.bytes,[&](auto destination) {
+                    std::fill(destination.begin(),destination.end(),0);
+                    std::get<LoaderFunction>(task.src)(destination.data(),destination.size());
+                });
             }
         }
 

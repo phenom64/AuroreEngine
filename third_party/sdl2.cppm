@@ -258,6 +258,8 @@ export namespace sdl {
         ALIAS_FUNCTION(GetInstanceExtensions, SDL_Vulkan_GetInstanceExtensions);
         ALIAS_FUNCTION(GetVkGetInstanceProcAddr, SDL_Vulkan_GetVkGetInstanceProcAddr);
         ALIAS_FUNCTION(CreateSurface, SDL_Vulkan_CreateSurface);
+        ALIAS_FUNCTION(LoadLoader, SDL_Vulkan_LoadLibrary);
+        ALIAS_FUNCTION(UnloadLoader, SDL_Vulkan_UnloadLibrary);
     }
 };
 

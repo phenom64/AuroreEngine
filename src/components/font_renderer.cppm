@@ -18,6 +18,7 @@ module;
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <span>
 #include <version>
 #include <limits>
 #include <cstdint>
@@ -38,6 +39,7 @@ module;
 export module auroreengine:components.font_renderer;
 
 import :resource_loader;
+import :rhi;
 import :shaders;
 import :texture;
 import :utils;
@@ -56,7 +58,7 @@ constexpr int glyph_padding = 8;
 std::vector<uint8_t> bake_glyph(const FT_Bitmap& bitmap) {
     const int w=bitmap.width+2*glyph_padding, h=bitmap.rows+2*glyph_padding;
     std::vector<uint8_t> result(w*h*4,0);
-    std::vector<float> base(w*h,0), tmp(w*h), blurred(w*h);
+    std::vector<float> base(w*h,0), tmp(w*h);
     for(int y=0;y<static_cast<int>(bitmap.rows);++y) for(int x=0;x<static_cast<int>(bitmap.width);++x)
         base[(y+glyph_padding)*w+x+glyph_padding]=bitmap.buffer[y*bitmap.pitch+x]/255.0f;
     for(int i=0;i<w*h;++i) result[i*4]=result[i*4+3]=static_cast<uint8_t>(base[i]*255);
@@ -65,13 +67,14 @@ std::vector<uint8_t> bake_glyph(const FT_Bitmap& bitmap) {
         const float sigma=channel==1?1.2f:2.8f;
         std::array<float,15> kernel{}; float sum=0;
         for(int k=-radius;k<=radius;++k) { const float weight=std::exp(-k*k/(2*sigma*sigma)); kernel[k+radius]=weight;sum+=weight; }
+        const float invSum = 1.0f / sum;
         for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
             float v=0; for(int k=-radius;k<=radius;++k) if(x+k>=0&&x+k<w) v+=base[y*w+x+k]*kernel[k+radius];
-            tmp[y*w+x]=v/sum;
+            tmp[y*w+x]=v*invSum;
         }
         for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
             float v=0; for(int k=-radius;k<=radius;++k) if(y+k>=0&&y+k<h) v+=tmp[(y+k)*w+x]*kernel[k+radius];
-            result[(y*w+x)*4+channel]=static_cast<uint8_t>(std::clamp(v/sum*255,0.0f,255.0f));
+            result[(y*w+x)*4+channel]=static_cast<uint8_t>(std::clamp(v*invSum*255.0f,0.0f,255.0f));
         }
     }
     return result;
@@ -116,22 +119,30 @@ struct ft_face_wrapper {
 };
 
 export class font_renderer {
-    private:
-        static constexpr bool check_features(const gpu_features& features) {
-            if(!features.features.geometryShader)
-                return false;
-            return true;
-        }
     public:
         static constexpr char default_start_char = 32;
         static constexpr char default_end_char = 127;
         static constexpr size_t default_max_characters = 1024;
         static constexpr size_t default_max_texts = 128;
+        static constexpr size_t default_max_glyphs = 16384;
 
         font_renderer(std::string  font_name, int font_size,
-            vk::Device device, vma::Allocator allocator, vk::Extent2D frameSize, const gpu_features& features)
-            : fontName(std::move(font_name)), fontSize(font_size), device(device), allocator(allocator),
-              compat_mode(!check_features(features)) { set_target_extent(frameSize); }
+            rhi::Device& rhiDevice, rhi::Extent2D frameSize)
+            : rhiDevice(&rhiDevice), device(rhi::interop::native_device(rhiDevice)),
+              allocator(rhi::interop::native_allocator(rhiDevice)),
+              fontName(std::move(font_name)), fontSize(font_size) { set_target_extent(frameSize); }
+
+        // Optional compact sizing before preload() (e.g. small wordmark atlases or low-RAM profiles).
+        void set_atlas_size(int width, int height) {
+            if(textureReady.valid()) throw std::logic_error("Set atlas size before font preload");
+            if(width <= 0 || height <= 0) throw std::invalid_argument("Font atlas dimensions must be positive");
+            atlasWidthOverride = width;
+            atlasHeightOverride = height;
+        }
+        void set_max_glyphs(size_t count) {
+            if(count == 0) throw std::invalid_argument("Font max glyphs must be positive");
+            maxGlyphsOverride = count;
+        }
         ~font_renderer() {
             // loadTexture owns a raw destination pointer until its future resolves.
             // Keep that texture and the loader callback's atlas alive through completion.
@@ -139,7 +150,7 @@ export class font_renderer {
         }
 
         // Keep the atlas and shaped-text cache while updating coordinate conversion.
-        void set_target_extent(vk::Extent2D extent) {
+        void set_target_extent(rhi::Extent2D extent) {
             if (extent.width == 0 || extent.height == 0)
                 throw std::invalid_argument("Font renderer target extent must be nonzero");
             aspectRatio = static_cast<double>(extent.width) / extent.height;
@@ -159,18 +170,20 @@ export class font_renderer {
 #ifdef AUROREENGINE_USE_HARFBUZZ
         // Record before a render pass, submitting atlas updates in graphics-queue order.
         // Append-only staging keeps every recorded copy immutable until this atlas is retired.
-        void stage_glyphs(vk::CommandBuffer cmd, std::string_view text)
+        void stage_glyphs(rhi::CommandList& commands, std::string_view text)
         {
             if(!shaper) return;
             shape_text(text);
-            stage_glyphs(cmd);
+            stage_glyphs(commands);
         }
 
         // Drain glyphs requested by prior measurement/draw calls. An unseen run
         // encountered inside a render pass becomes drawable after the next drain.
-        void stage_glyphs(vk::CommandBuffer cmd)
+        void stage_glyphs(rhi::CommandList& commands)
         {
             if(!shaper || !textureReady.valid()) return;
+            // Partial atlas updates into the loader-owned texture.
+            const vk::CommandBuffer cmd = rhi::interop::native(commands);
             if(textureReady.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
             textureReady.get();
             std::vector<detail::font_shaper::glyph_id> missing;
@@ -178,68 +191,83 @@ export class font_renderer {
             for(const auto key : pendingGlyphs)
                 if(!atlas->glyphs.contains(key)) missing.push_back(key);
             if(missing.empty()) return;
-            if(!glyphStagingMap) {
-                glyphStagingSize = static_cast<vk::DeviceSize>(atlas->width) * atlas->height * 4;
+            const auto atlasBytes = static_cast<vk::DeviceSize>(atlas->width) * atlas->height * 4;
+            const auto atom = allocator.getPhysicalDeviceProperties()->limits.nonCoherentAtomSize;
+            const auto ensure_staging_chunk = [&](vk::DeviceSize required) {
+                if(glyphStagingMap && glyphStagingUsed + required <= glyphStagingSize) return;
+                if(glyphStagingBuf) {
+                    retiredGlyphStaging.push_back({std::move(glyphStagingAlloc), std::move(glyphStagingBuf), std::move(glyphStagingMap)});
+                }
+                const vk::DeviceSize defaultChunk = std::min<vk::DeviceSize>(atlasBytes, 1024ull * 1024ull);
+                glyphStagingSize = std::max(defaultChunk, aligned_size(required, std::max<vk::DeviceSize>(atom, 4096)));
                 vk::BufferCreateInfo info({}, glyphStagingSize, vk::BufferUsageFlagBits::eTransferSrc);
                 vma::AllocationCreateInfo memoryInfo({}, vma::MemoryUsage::eCpuToGpu);
                 auto [buffer, memory] = allocator.createBufferUnique(info, memoryInfo);
                 glyphStagingBuf = std::move(buffer);
                 glyphStagingAlloc = std::move(memory);
                 glyphStagingMap = std::make_unique<vma::MemoryMapping>(allocator, glyphStagingAlloc.get());
-            }
-            struct Pending { detail::font_shaper::glyph_id key; HBGlyph glyph; vk::DeviceSize offset; };
+                glyphStagingUsed = 0;
+            };
+            struct Pending { detail::font_shaper::glyph_id key; HBGlyph glyph; std::vector<uint8_t> pixels; vk::DeviceSize offset; };
             std::vector<Pending> pending;
             pending.reserve(missing.size());
             const auto oldX = atlas->packX, oldY = atlas->packY, oldShelf = atlas->packShelfH;
-            const auto atom = allocator.getPhysicalDeviceProperties()->limits.nonCoherentAtomSize;
-            detail::font_staging_batch batch(glyphStagingUsed, glyphStagingSize, atom);
-            auto* base = static_cast<uint8_t*>(glyphStagingMap->get());
+            vk::DeviceSize totalPixelsBytes = 0;
             try {
                 for(auto key : missing) {
                     auto raster = rasterize_glyph(*atlas, shaper->face(detail::font_shaper::face_index(key)),
                                                   detail::font_shaper::glyph_index(key));
-                    const auto offset = batch.append(raster.pixels.size());
-                    if(!raster.pixels.empty()) std::memcpy(base + offset, raster.pixels.data(), raster.pixels.size());
-                    pending.push_back({key, raster.glyph, offset});
+                    totalPixelsBytes += aligned_size(raster.pixels.size(), 4);
+                    pending.push_back({key, raster.glyph, std::move(raster.pixels), 0});
                 }
             } catch(...) {
                 atlas->packX = oldX; atlas->packY = oldY; atlas->packShelfH = oldShelf;
                 throw;
             }
-            std::vector<vk::BufferImageCopy> copies;
-            copies.reserve(pending.size());
-            for(const auto& entry : pending) {
-                if(entry.glyph.bitmapSize.x && entry.glyph.bitmapSize.y)
-                    copies.emplace_back(entry.offset, 0, 0,
-                        vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
-                        vk::Offset3D(entry.glyph.atlasPos.x, entry.glyph.atlasPos.y, 0),
-                        vk::Extent3D(entry.glyph.bitmapSize.x, entry.glyph.bitmapSize.y, 1));
-            }
-            if(!copies.empty()) {
-                allocator.flushAllocation(glyphStagingAlloc.get(), batch.flush_begin(), batch.reserved_end() - batch.flush_begin());
-                cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer,
-                    {}, {}, {}, vk::ImageMemoryBarrier(
-                        vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferWrite,
-                        vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
-                        vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
-                cmd.copyBufferToImage(glyphStagingBuf.get(), fontTexture->image, vk::ImageLayout::eTransferDstOptimal, copies);
-                cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
-                    {}, {}, {}, vk::ImageMemoryBarrier(
-                        vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead,
-                        vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
-                        vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+            if(totalPixelsBytes > 0) {
+                ensure_staging_chunk(totalPixelsBytes + std::max<vk::DeviceSize>(atom, 64));
+                detail::font_staging_batch batch(glyphStagingUsed, glyphStagingSize, atom);
+                auto* base = static_cast<uint8_t*>(glyphStagingMap->get());
+                std::vector<vk::BufferImageCopy> copies;
+                copies.reserve(pending.size());
+                for(auto& entry : pending) {
+                    if(!entry.pixels.empty()) {
+                        entry.offset = batch.append(entry.pixels.size());
+                        std::memcpy(base + entry.offset, entry.pixels.data(), entry.pixels.size());
+                    }
+                    if(entry.glyph.bitmapSize.x && entry.glyph.bitmapSize.y) {
+                        copies.emplace_back(entry.offset, 0, 0,
+                            vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
+                            vk::Offset3D(entry.glyph.atlasPos.x, entry.glyph.atlasPos.y, 0),
+                            vk::Extent3D(entry.glyph.bitmapSize.x, entry.glyph.bitmapSize.y, 1));
+                    }
+                }
+                if(!copies.empty()) {
+                    allocator.flushAllocation(glyphStagingAlloc.get(), batch.flush_begin(), batch.reserved_end() - batch.flush_begin());
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer,
+                        {}, {}, {}, vk::ImageMemoryBarrier(
+                            vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferWrite,
+                            vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
+                            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+                    cmd.copyBufferToImage(glyphStagingBuf.get(), fontTexture->image, vk::ImageLayout::eTransferDstOptimal, copies);
+                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
+                        {}, {}, {}, vk::ImageMemoryBarrier(
+                            vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead,
+                            vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
+                            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+                }
+                glyphStagingUsed = batch.reserved_end();
             }
             for(const auto& entry : pending) {
                 atlas->glyphs.emplace(entry.key, entry.glyph);
                 pendingGlyphs.erase(entry.key);
             }
-            glyphStagingUsed = batch.reserved_end();
         }
 #else
-        void stage_glyphs(vk::CommandBuffer, std::string_view) {}
-        void stage_glyphs(vk::CommandBuffer) {}
+        void stage_glyphs(rhi::CommandList&, std::string_view) {}
+        void stage_glyphs(rhi::CommandList&) {}
 #endif
 
         // Supply known UI strings before preload; their shaped glyphs share the single CPU atlas upload.
@@ -257,16 +285,12 @@ export class font_renderer {
 
         // Caller drains GPU work before replacing render-pass pipelines.
         // Keep the resident atlas, shaping cache and descriptors intact.
-        void rebuild_pipelines(const std::vector<vk::RenderPass>& renderPasses,
-                              vk::SampleCountFlagBits samples, vk::PipelineCache cache = {}) {
-            pipelines.clear();
-            last_sample_count = samples;
-            build_pipelines(renderPasses, cache);
+        void rebuild_pipelines(std::span<const rhi::PassRef> passes) {
+            pipeline.prepare(passes);
         }
 
         std::shared_future<void> preload(resource_loader* loader,
-            const std::vector<vk::RenderPass>& renderPasses, vk::SampleCountFlagBits sampleCount,
-            vk::PipelineCache pipelineCache = {},
+            std::span<const rhi::PassRef> passes,
             FT_Library ft = nullptr,
             char32_t startChar = default_start_char, char32_t endChar = default_end_char,
             size_t maxCharacters = default_max_characters, size_t maxTexts = default_max_texts)
@@ -279,11 +303,62 @@ export class font_renderer {
 #endif
             this->maxCharacters = maxCharacters;
             this->maxTexts = maxTexts;
+            const size_t requestedGlyphs = maxTexts * maxCharacters;
+            this->maxGlyphs = maxGlyphsOverride > 0
+                ? maxGlyphsOverride
+                : std::min(requestedGlyphs, default_max_glyphs);
 
-            if(compat_mode) {
-                spdlog::warn("Font Renderer: No geometry shader support, falling back to compatibility mode");
-            }
-
+#ifdef AUROREENGINE_USE_HARFBUZZ
+            const int width = atlasWidthOverride > 0 ? atlasWidthOverride : 2048;
+            const int height = atlasHeightOverride > 0 ? atlasHeightOverride : 2048;
+            shaper = std::make_unique<detail::font_shaper>(fontName, fontSize, fallbackFonts);
+            const auto primaryFace = shaper->face(0);
+            fontLineMetrics = {
+                static_cast<float>(primaryFace->size->metrics.ascender) / (64.0f * std::max(fontSize,1)),
+                -static_cast<float>(primaryFace->size->metrics.descender) / (64.0f * std::max(fontSize,1))
+            };
+            lineHeight = shaper->line_height();
+            baselinePx = shaper->baseline();
+            atlas = std::make_shared<GlyphAtlas>();
+            atlas->width = width; atlas->height = height;
+            retiredGlyphStaging.clear();
+            glyphStagingMap.reset(); glyphStagingAlloc.reset(); glyphStagingBuf.reset();
+            glyphStagingSize = glyphStagingUsed = 0;
+            fontTexture = std::make_unique<texture>(device, allocator, width, height,
+                vk::ImageUsageFlagBits::eSampled, vk::Format::eR8G8B8A8Unorm);
+            // Separate FT/HB objects on the loader thread. The callback owns all its
+            // CPU state and never touches a renderer that might be being destroyed.
+            auto uploadShaper = std::make_shared<detail::font_shaper>(fontName, fontSize, fallbackFonts);
+            const bool preloadOnly = !preloadTexts.empty() && (atlasWidthOverride > 0 || atlasHeightOverride > 0);
+            textureReady = loader->loadTexture(fontTexture.get(),
+                [atlasCapture = atlas, uploadShaper = std::move(uploadShaper), texts = preloadTexts, preloadOnly](uint8_t* p, size_t size) {
+                auto& atlas = *atlasCapture;
+                const size_t need = static_cast<size_t>(atlas.width) * atlas.height * 4;
+                if(need > size) throw std::runtime_error("Font atlas staging too small");
+                std::fill(p, p + need, 0x00);
+                auto insert = [&](detail::font_shaper::glyph_id key) {
+                    if(atlas.glyphs.contains(key)) return;
+                    auto raster = rasterize_glyph(atlas, uploadShaper->face(detail::font_shaper::face_index(key)),
+                                                  detail::font_shaper::glyph_index(key));
+                    const auto& glyph = raster.glyph;
+                    for(int y=0; y<glyph.bitmapSize.y; ++y)
+                        std::memcpy(p + ((glyph.atlasPos.y+y)*atlas.width + glyph.atlasPos.x)*4,
+                                    raster.pixels.data() + y*glyph.bitmapSize.x*4, glyph.bitmapSize.x*4);
+                    atlas.glyphs.emplace(key, glyph);
+                };
+                // Bounded primary Latin bootstrap. Compact explicit-preload atlases
+                // (e.g. wordmarks) only bake their requested strings + .notdef.
+                insert(detail::font_shaper::glyph_key(0, 0));
+                if(!preloadOnly) {
+                    for(std::uint32_t cp=32; cp<=511; ++cp) {
+                        const auto gid = FT_Get_Char_Index(uploadShaper->face(0), cp);
+                        if(gid) insert(detail::font_shaper::glyph_key(0, gid));
+                    }
+                }
+                for(const auto& text : texts)
+                    for(const auto& glyph : uploadShaper->shape(text).glyphs) insert(glyph.key);
+            });
+#else
             std::unique_ptr<ft_library_wrapper> ftManager;
             FT_Library ftLib = nullptr;
             if(ft == nullptr) {
@@ -301,46 +376,6 @@ export class font_renderer {
                 static_cast<float>(ftFace->get()->size->metrics.ascender) / (64.0f * std::max(fontSize,1)),
                 -static_cast<float>(ftFace->get()->size->metrics.descender) / (64.0f * std::max(fontSize,1))
             };
-#ifdef AUROREENGINE_USE_HARFBUZZ
-            const int width = 2048, height = 2048;
-            shaper = std::make_unique<detail::font_shaper>(fontName, fontSize, fallbackFonts);
-            lineHeight = shaper->line_height();
-            baselinePx = shaper->baseline();
-            atlas = std::make_shared<GlyphAtlas>();
-            atlas->width = width; atlas->height = height;
-            glyphStagingMap.reset(); glyphStagingAlloc.reset(); glyphStagingBuf.reset();
-            glyphStagingSize = glyphStagingUsed = 0;
-            fontTexture = std::make_unique<texture>(device, allocator, width, height,
-                vk::ImageUsageFlagBits::eSampled, vk::Format::eR8G8B8A8Unorm);
-            // Separate FT/HB objects on the loader thread. The callback owns all its
-            // CPU state and never touches a renderer that might be being destroyed.
-            auto uploadShaper = std::make_shared<detail::font_shaper>(fontName, fontSize, fallbackFonts);
-            textureReady = loader->loadTexture(fontTexture.get(),
-                [atlasCapture = atlas, uploadShaper = std::move(uploadShaper), texts = preloadTexts](uint8_t* p, size_t size) {
-                auto& atlas = *atlasCapture;
-                const size_t need = static_cast<size_t>(atlas.width) * atlas.height * 4;
-                if(need > size) throw std::runtime_error("Font atlas staging too small");
-                std::fill(p, p + need, 0x00);
-                auto insert = [&](detail::font_shaper::glyph_id key) {
-                    if(atlas.glyphs.contains(key)) return;
-                    auto raster = rasterize_glyph(atlas, uploadShaper->face(detail::font_shaper::face_index(key)),
-                                                  detail::font_shaper::glyph_index(key));
-                    const auto& glyph = raster.glyph;
-                    for(int y=0; y<glyph.bitmapSize.y; ++y)
-                        std::memcpy(p + ((glyph.atlasPos.y+y)*atlas.width + glyph.atlasPos.x)*4,
-                                    raster.pixels.data() + y*glyph.bitmapSize.x*4, glyph.bitmapSize.x*4);
-                    atlas.glyphs.emplace(key, glyph);
-                };
-                // Bounded primary Latin bootstrap. Other scripts use only supplied text.
-                insert(detail::font_shaper::glyph_key(0, 0));
-                for(std::uint32_t cp=32; cp<=511; ++cp) {
-                    const auto gid = FT_Get_Char_Index(uploadShaper->face(0), cp);
-                    if(gid) insert(detail::font_shaper::glyph_key(0, gid));
-                }
-                for(const auto& text : texts)
-                    for(const auto& glyph : uploadShaper->shape(text).glyphs) insert(glyph.key);
-            });
-#else
             unsigned int columns = std::ceil(std::sqrt(static_cast<double>(endChar - startChar + 1)));
             unsigned int rows = std::ceil(static_cast<double>(endChar - startChar + 1) / columns);
 
@@ -407,6 +442,7 @@ export class font_renderer {
             baselinePx = baseline;
 #endif
 
+#ifndef AUROREENGINE_USE_HARFBUZZ
             struct guarantee_order {
 #if __cpp_lib_move_only_function >= 202110L && __linux__
                 std::unique_ptr<ft_library_wrapper> ftManager;
@@ -419,7 +455,6 @@ export class font_renderer {
                 .ftManager=std::move(ftManager), .ftFace=std::move(ftFace)
             };
 
-#ifndef AUROREENGINE_USE_HARFBUZZ
             // Use UNORM to avoid sRGB gamma interaction on grayscale glyphs
             fontTexture = std::make_unique<texture>(device, allocator, width, height,
                 vk::ImageUsageFlagBits::eSampled, vk::Format::eR8G8B8A8Unorm);
@@ -462,137 +497,35 @@ export class font_renderer {
             );
 #endif
 
-            // Clamp to edge to avoid bleeding between glyph tiles
-            vk::SamplerCreateInfo sampler_info({}, vk::Filter::eLinear, vk::Filter::eLinear, vk::SamplerMipmapMode::eLinear,
-                vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge,
-                0.0f, false, 0.0f, false, vk::CompareOp::eNever, 0.0f, 0.0f, vk::BorderColor::eFloatTransparentBlack, false);
-            sampler = device.createSamplerUnique(sampler_info);
-
-            {
-                std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
-                    vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eGeometry | vk::ShaderStageFlagBits::eFragment),
-                    vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment)
-                };
-                vk::DescriptorSetLayoutCreateInfo layout_info({}, bindings);
-                descriptorLayout = device.createDescriptorSetLayoutUnique(layout_info);
-                debugName(device, descriptorLayout.get(), "Font Renderer Descriptor Layout");
-            }
-            {
-                vk::PipelineLayoutCreateInfo layout_info({}, descriptorLayout.get());
-                pipelineLayout = device.createPipelineLayoutUnique(layout_info);
-                debugName(device, pipelineLayout.get(), "Font Renderer Pipeline Layout");
-            }
-            {
-                // Remember sample count for later on-demand pipeline builds
-                last_sample_count = sampleCount;
-                build_pipelines(renderPasses, pipelineCache);
-            }
+            if(!pipeline) create_pipeline();
+            pipeline.prepare(passes);
             return textureReady;
         }
         // Expose the font atlas for optional debugging (e.g., draw via image_renderer)
         const texture* get_atlas() const { return fontTexture.get(); }
-        void prepare(int imageCount) {
-            std::array<vk::DescriptorPoolSize, 2> sizes = {
-                vk::DescriptorPoolSize(vk::DescriptorType::eUniformBufferDynamic, 1*imageCount),
-                vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 1*imageCount)
-            };
-            vk::DescriptorPoolCreateInfo pool_info({}, imageCount, sizes);
-            descriptorPool = device.createDescriptorPoolUnique(pool_info);
-
-            std::vector<vk::DescriptorSetLayout> layouts(imageCount);
-            std::fill(layouts.begin(), layouts.end(), descriptorLayout.get());
-            vk::DescriptorSetAllocateInfo set_info(descriptorPool.get(), layouts);
-            descriptorSets = device.allocateDescriptorSets(set_info);
-
-            const auto alignment = allocator.getPhysicalDeviceProperties()->limits.minUniformBufferOffsetAlignment;
-            uniformStride = aligned_size(sizeof(TextUniform), alignment);
-
-            vertexPointers.clear();
-            vertexMappings.clear();
-            vertexBuffers.clear();
-            vertexMemories.clear();
-
-            uniformPointers.clear();
-            uniformMappings.clear();
-            uniformBuffers.clear();
-            uniformMemories.clear();
-
-            std::vector<vk::WriteDescriptorSet> writes(imageCount*2);
-            std::vector<vk::DescriptorBufferInfo> bufferInfos(imageCount);
-            vk::DescriptorImageInfo imageInfo(sampler.get(), fontTexture->imageView.get(), vk::ImageLayout::eShaderReadOnlyOptimal);
-            for(int i=0; i<imageCount; i++)
-            {
-                {
-                    vk::DeviceSize size{};
-                    if(compat_mode) {
-                        size = maxTexts*maxCharacters*sizeof(VertexCharacter)*6;
-                    } else {
-                        size = maxTexts*maxCharacters*sizeof(VertexCharacter);
-                    }
-                    vk::BufferCreateInfo vertex_info({}, size, vk::BufferUsageFlagBits::eVertexBuffer);
-                    vma::AllocationCreateInfo va_info({}, vma::MemoryUsage::eCpuToGpu);
-                    auto [vb, va] = allocator.createBufferUnique(vertex_info, va_info);
-                    auto& mapping = vertexMappings.emplace_back(allocator, va.get());
-                    vertexPointers.push_back(reinterpret_cast<VertexCharacter*>(mapping.get()));
-                    vertexBuffers.push_back(std::move(vb));
-                    vertexMemories.push_back(std::move(va));
-                }
-
-                {
-                    vk::BufferCreateInfo uniform_info(
-                        {},
-                        static_cast<vk::DeviceSize>(maxTexts) * uniformStride,
-                        vk::BufferUsageFlagBits::eUniformBuffer);
-                    vma::AllocationCreateInfo ua_info({}, vma::MemoryUsage::eCpuToGpu);
-                    auto [ub, ua] = allocator.createBufferUnique(uniform_info, ua_info);
-                    auto& mapping = uniformMappings.emplace_back(allocator, ua.get());
-                    uniformPointers.emplace_back(mapping.get(), alignment);
-
-                    bufferInfos[i].setBuffer(ub.get()).setOffset(0).setRange(sizeof(TextUniform));
-                    writes[2*i+0].setDstSet(descriptorSets[i]).setDstBinding(0).setDstArrayElement(0)
-                        .setDescriptorType(vk::DescriptorType::eUniformBufferDynamic).setDescriptorCount(1).setBufferInfo(bufferInfos[i]);
-                    writes[2*i+1].setDstSet(descriptorSets[i]).setDstBinding(1).setDstArrayElement(0)
-                        .setDescriptorType(vk::DescriptorType::eCombinedImageSampler).setDescriptorCount(1).setImageInfo(imageInfo);
-
-                    uniformBuffers.push_back(std::move(ub));
-                    uniformMemories.push_back(std::move(ua));
-                }
-            }
-            device.updateDescriptorSets(writes, {});
-
-            uniformOffsets.resize(imageCount);
-            vertexOffsets.resize(imageCount);
-        }
-        void finish(int frame) {
-            vertexOffsets[frame] = 0;
-            uniformOffsets[frame] = 0;
-        }
-
-        void renderText(vk::CommandBuffer cmd, int frame, vk::RenderPass renderPass, std::string_view text,
+        void renderText(rhi::CommandList& cmd, std::string_view text,
             float x, float y, float scale = 1.0f, glm::vec4 color = glm::vec4(1.0, 1.0, 1.0, 1.0),
             float shadow=0.0f, float glow=0.0f,glm::vec4 fade_bounds=glm::vec4(0),glm::vec4 fade_values=glm::vec4(1))
         {
-            if(vertexOffsets[frame] + text.size() > maxTexts*maxCharacters) {
+            if(text.size() > maxGlyphs) {
                 throw std::runtime_error("Too many characters");
-            }
-            if(uniformOffsets[frame] >= maxTexts) {
-                throw std::runtime_error("Too many texts");
             }
             if(textureReady.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                 return;
             }
             textureReady.get();
 
-            int compat_factor = compat_mode ? 6 : 1;
             int total_chars = 0;
+            const float invLineHeight = 1.0f / lineHeight;
             {
-                VertexCharacter* vc = vertexPointers[frame] + compat_factor*vertexOffsets[frame];
+                glyphScratch.resize(std::min(text.size() + 1, maxGlyphs));
 
 #ifdef AUROREENGINE_USE_HARFBUZZ
                 if(shaper) {
                     const auto& shaped=shape_text(text);
-                    if(vertexOffsets[frame] + shaped.glyphs.size() > maxTexts*maxCharacters)
+                    if(shaped.glyphs.size() > maxGlyphs)
                         throw std::runtime_error("Too many shaped glyphs");
+                    glyphScratch.resize(shaped.glyphs.size());
                     // A render pass cannot upload atlas data. Defer an unseen run
                     // intact until stage_glyphs drains its queued glyphs next frame.
                     for(const auto& positioned : shaped.glyphs)
@@ -601,31 +534,14 @@ export class font_renderer {
                     for(const auto& positioned:shaped.glyphs) {
                         auto it = atlas->glyphs.find(positioned.glyph);
                         const HBGlyph& g = it->second;
-                        float x_off = positioned.x_offset;
-                        float y_off = positioned.y_offset;
-                        if(compat_mode) {
-                            float x0 = cx + x_off + static_cast<float>(g.bearing.x) / lineHeight;
-                            float y0 = cy + y_off + static_cast<float>(baselinePx - g.bearing.y) / lineHeight;
-                            glm::vec2 size = {static_cast<float>(g.bitmapSize.x) / lineHeight, static_cast<float>(g.bitmapSize.y) / lineHeight};
-                            float invW = 1.0f / static_cast<float>(fontTexture->width);
-                            float invH = 1.0f / static_cast<float>(fontTexture->height);
-                            glm::vec2 uv0{static_cast<float>(g.atlasPos.x) * invW, static_cast<float>(g.atlasPos.y) * invH};
-                            glm::vec2 uv1{static_cast<float>(g.atlasPos.x+g.bitmapSize.x) * invW, static_cast<float>(g.atlasPos.y+g.bitmapSize.y) * invH};
-                            VertexCharacter tl{ {x0, y0}, {uv0.x, uv0.y}, {}, color };
-                            VertexCharacter bl{ {x0, y0+size.y}, {uv0.x, uv1.y}, {}, color };
-                            VertexCharacter tr{ {x0+size.x, y0}, {uv1.x, uv0.y}, {}, color };
-                            VertexCharacter br{ {x0+size.x, y0+size.y}, {uv1.x, uv1.y}, {}, color };
-                            vc[6*total_chars+0] = tl;
-                            vc[6*total_chars+1] = bl;
-                            vc[6*total_chars+2] = tr;
-                            vc[6*total_chars+3] = tr;
-                            vc[6*total_chars+4] = bl;
-                            vc[6*total_chars+5] = br;
-                        } else {
-                            float x0 = cx + x_off + static_cast<float>(g.bearing.x) / lineHeight;
-                            float y0 = cy + y_off + static_cast<float>(baselinePx - g.bearing.y) / lineHeight;
-                            vc[total_chars] = { {x0, y0}, {static_cast<float>(g.atlasPos.x) / lineHeight, static_cast<float>(g.atlasPos.y) / lineHeight}, {static_cast<float>(g.bitmapSize.x) / lineHeight, static_cast<float>(g.bitmapSize.y) / lineHeight}, color };
-                        }
+                        float x0 = cx + positioned.x_offset + static_cast<float>(g.bearing.x) * invLineHeight;
+                        float y0 = cy + positioned.y_offset + static_cast<float>(baselinePx - g.bearing.y) * invLineHeight;
+                        glyphScratch[total_chars] = {
+                            {x0, y0},
+                            {static_cast<float>(g.atlasPos.x) * invLineHeight, static_cast<float>(g.atlasPos.y) * invLineHeight},
+                            {static_cast<float>(g.bitmapSize.x) * invLineHeight, static_cast<float>(g.bitmapSize.y) * invLineHeight},
+                            color
+                        };
                         cx += positioned.advance;
                         total_chars++;
                     }
@@ -644,23 +560,15 @@ export class font_renderer {
                         if(c == '\n') { cy += 1; cx = 0; continue; }
                         if(!glyphs.contains(c)) c = '?';
                         const GlyphMetrics& g = glyphs.at(c);
-                        if(compat_mode) {
-                            float x0 = cx + static_cast<float>(g.bearing.x) / lineHeight;
-                            float y0 = cy + static_cast<float>(baselinePx - g.bearing.y) / lineHeight;
-                            glm::vec2 size = {static_cast<float>(g.bitmapSize.x) / lineHeight, static_cast<float>(g.bitmapSize.y) / lineHeight};
-                            float invW = 1.0f / static_cast<float>(fontTexture->width);
-                            float invH = 1.0f / static_cast<float>(fontTexture->height);
-                            VertexCharacter tl{ {x0, y0}, {static_cast<float>(g.atlasPos.x) * invW, static_cast<float>(g.atlasPos.y) * invH}, {}, color };
-                            VertexCharacter bl{ {x0, y0+size.y}, {static_cast<float>(g.atlasPos.x) * invW, static_cast<float>(g.atlasPos.y+g.bitmapSize.y) * invH}, {}, color };
-                            VertexCharacter tr{ {x0+size.x, y0}, {static_cast<float>(g.atlasPos.x+g.bitmapSize.x) * invW, static_cast<float>(g.atlasPos.y) * invH}, {}, color };
-                            VertexCharacter br{ {x0+size.x, y0+size.y}, {static_cast<float>(g.atlasPos.x+g.bitmapSize.x) * invW, static_cast<float>(g.atlasPos.y+g.bitmapSize.y) * invH}, {}, color };
-                            vc[6*total_chars+0] = tl; vc[6*total_chars+1] = bl; vc[6*total_chars+2] = tr; vc[6*total_chars+3] = tr; vc[6*total_chars+4] = bl; vc[6*total_chars+5] = br;
-                        } else {
-                            float x0 = cx + static_cast<float>(g.bearing.x) / lineHeight;
-                            float y0 = cy + static_cast<float>(baselinePx - g.bearing.y) / lineHeight;
-                            vc[total_chars] = { {x0, y0}, {static_cast<float>(g.atlasPos.x) / lineHeight, static_cast<float>(g.atlasPos.y) / lineHeight}, {static_cast<float>(g.bitmapSize.x) / lineHeight, static_cast<float>(g.bitmapSize.y) / lineHeight}, color };
-                        }
-                        cx += static_cast<float>(g.advance) / lineHeight;
+                        float x0 = cx + static_cast<float>(g.bearing.x) * invLineHeight;
+                        float y0 = cy + static_cast<float>(baselinePx - g.bearing.y) * invLineHeight;
+                        glyphScratch[total_chars] = {
+                            {x0, y0},
+                            {static_cast<float>(g.atlasPos.x) * invLineHeight, static_cast<float>(g.atlasPos.y) * invLineHeight},
+                            {static_cast<float>(g.bitmapSize.x) * invLineHeight, static_cast<float>(g.bitmapSize.y) * invLineHeight},
+                            color
+                        };
+                        cx += static_cast<float>(g.advance) * invLineHeight;
                         total_chars++;
                     }
                 }
@@ -673,52 +581,23 @@ export class font_renderer {
                 // Position the text run using the provided (x,y) in normalized space
                 glm::vec2 pos = glm::vec2(x, y)*2.0f - glm::vec2(1.0f);
 
-                TextUniform& uni = uniformPointers[frame][uniformOffsets[frame]];
+                TextUniform uni{};
                 glm::mat4 matrix = glm::mat4(1.0f);
                 matrix = glm::translate(matrix, glm::vec3(pos, 0.0f));
                 matrix = glm::scale(matrix, glm::vec3(scale/aspectRatio, scale, 1.0f));
                 uni.matrix = matrix;
                 uni.effects={shadow,glow,0.0f,1.4f/static_cast<float>(fontTexture->height)};
                 uni.fade_bounds=fade_bounds;uni.fade_values=fade_values;
-
-                // Provide atlas dimensions in pixels; shader divides by this to normalize
-                if(compat_mode) {
-                    // compat path uses normalized texcoords
-                    uni.textureSize = {1.0f, 1.0f};
-                } else {
-                    // geometry path retains lineHeight-normalized texcoords
-                    uni.textureSize = {
-                        static_cast<float>(fontTexture->width) / lineHeight,
-                        static_cast<float>(fontTexture->height) / lineHeight
-                    };
-                }
+                uni.textureSize = {
+                    static_cast<float>(fontTexture->width) * invLineHeight,
+                    static_cast<float>(fontTexture->height) * invLineHeight
+                };
+                cmd.bind_pipeline(pipeline);
+                cmd.bind_uniform_data(0, uni);
             }
-            allocator.flushAllocation(
-                vertexMemories[frame].get(),
-                static_cast<vk::DeviceSize>(compat_factor) * vertexOffsets[frame] * sizeof(VertexCharacter),
-                static_cast<vk::DeviceSize>(compat_factor) * total_chars * sizeof(VertexCharacter));
-            allocator.flushAllocation(
-                uniformMemories[frame].get(),
-                uniformPointers[frame].offset(uniformOffsets[frame]),
-                sizeof(TextUniform));
-
-            auto itp = pipelines.find(renderPass);
-            if(itp == pipelines.end() || !itp->second) {
-                spdlog::warn("[FontRenderer] Pipeline for renderPass not found; creating on-demand");
-                build_pipelines({renderPass}, {});
-                itp = pipelines.find(renderPass);
-                if(itp == pipelines.end() || !itp->second) {
-                    spdlog::error("[FontRenderer] Failed to build pipeline for current renderPass");
-                    return;
-                }
-            }
-            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, itp->second.get());
-            cmd.bindVertexBuffers(0, vertexBuffers[frame].get(), compat_factor*vertexOffsets[frame]*sizeof(VertexCharacter));
-            cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout.get(), 0, descriptorSets[frame], uniformPointers[frame].offset(uniformOffsets[frame]));
-            cmd.draw(compat_factor*total_chars, 1, 0, 0);
-
-            vertexOffsets[frame] += total_chars;
-            uniformOffsets[frame]++;
+            cmd.bind_texture(1, rhi::texture_ref(*fontTexture), sampler);
+            cmd.bind_vertex_data(0, glyphScratch.data(), static_cast<std::size_t>(total_chars) * sizeof(VertexCharacter));
+            cmd.draw(4, static_cast<uint32_t>(total_chars));
         }
         float emScale() const noexcept { return 2.0f*lineHeight/std::max(fontSize,1); }
         float baselineEm() const noexcept { return static_cast<float>(baselinePx)/std::max(fontSize,1); }
@@ -753,60 +632,30 @@ export class font_renderer {
             return ((size + alignment - 1) / alignment) * alignment;
         }
 
-        void build_pipelines(const std::vector<vk::RenderPass>& renderPasses, vk::PipelineCache pipelineCache) {
-            vk::UniqueShaderModule vertexShader = compat_mode ?
-                shaders::font_renderer::vert_compat(device) :
-                shaders::font_renderer::vert(device);
-            vk::UniqueShaderModule geometryShader = {};
-            vk::UniqueShaderModule fragmentShader = shaders::font_renderer::frag(device);
-            std::vector<vk::PipelineShaderStageCreateInfo> shaderStages = {
-                vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, vertexShader.get(), "main"),
-                vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, fragmentShader.get(), "main")
-            };
-            if(!compat_mode) {
-                geometryShader = shaders::font_renderer::geom(device);
-                shaderStages.insert(shaderStages.begin()+1,
-                    vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eGeometry, geometryShader.get(), "main"));
-            }
-
-            vk::VertexInputBindingDescription binding(0, sizeof(VertexCharacter), vk::VertexInputRate::eVertex);
-            std::array<vk::VertexInputAttributeDescription, 4> attributes = {
-                vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32Sfloat, offsetof(VertexCharacter, position)),
-                vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32Sfloat, offsetof(VertexCharacter, texCoord)),
-                vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32Sfloat, offsetof(VertexCharacter, size)),
-                vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(VertexCharacter, color)),
-            };
-
-            vk::PipelineVertexInputStateCreateInfo vertex_input({}, binding, attributes);
-            vk::PipelineInputAssemblyStateCreateInfo input_assembly({},
-                compat_mode ? vk::PrimitiveTopology::eTriangleList : vk::PrimitiveTopology::ePointList);
-            vk::PipelineTessellationStateCreateInfo tesselation({}, {});
-
-            vk::Viewport v{};
-            vk::Rect2D s{};
-            vk::PipelineViewportStateCreateInfo viewport({}, v, s);
-
-            vk::PipelineRasterizationStateCreateInfo rasterization({}, false, false, vk::PolygonMode::eFill, vk::CullModeFlagBits::eNone, vk::FrontFace::eCounterClockwise, false, 0.0f, 0.0f, 0.0f, 1.0f);
-            vk::PipelineMultisampleStateCreateInfo multisample({}, last_sample_count);
-            vk::PipelineDepthStencilStateCreateInfo depthStencil({}, false, false);
-
-            vk::PipelineColorBlendAttachmentState attachment(true, vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
-                vk::BlendFactor::eOne, vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
-                vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
-            vk::PipelineColorBlendStateCreateInfo colorBlend({}, false, vk::LogicOp::eClear, attachment);
-
-            std::array<vk::DynamicState, 2> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-            vk::PipelineDynamicStateCreateInfo dynamic({}, dynamicStates);
-
-            vk::GraphicsPipelineCreateInfo pipeline_info({}, shaderStages, &vertex_input,
-                &input_assembly, &tesselation, &viewport, &rasterization, &multisample, &depthStencil, &colorBlend, &dynamic, pipelineLayout.get(), {});
-
-            auto newPipelines = createPipelines(device, pipelineCache, pipeline_info, renderPasses, "Font Renderer Pipeline");
-            for(auto& [rp, p] : newPipelines) {
-                pipelines[rp] = std::move(p);
-            }
+        void create_pipeline() {
+            // Clamp to edge to avoid bleeding between glyph tiles.
+            sampler = rhiDevice->create_sampler({.mag_filter = rhi::Filter::Linear, .min_filter = rhi::Filter::Linear,
+                .mipmap_mode = rhi::MipmapMode::Linear, .address_u = rhi::AddressMode::ClampToEdge,
+                .address_v = rhi::AddressMode::ClampToEdge, .address_w = rhi::AddressMode::ClampToEdge,
+                .max_anisotropy = 0.0F, .min_lod = 0.0F, .max_lod = 0.0F});
+            pipeline = rhiDevice->create_pipeline({
+                .vertex = shaders::font_renderer::vert(),
+                .fragment = shaders::font_renderer::frag(),
+                .vertex_bindings = {{.binding = 0, .stride = sizeof(VertexCharacter), .per_instance = true}},
+                .vertex_attributes = {
+                    {.location = 0, .format = rhi::VertexFormat::Float2, .offset = offsetof(VertexCharacter, position)},
+                    {.location = 1, .format = rhi::VertexFormat::Float2, .offset = offsetof(VertexCharacter, texCoord)},
+                    {.location = 2, .format = rhi::VertexFormat::Float2, .offset = offsetof(VertexCharacter, size)},
+                    {.location = 3, .format = rhi::VertexFormat::Float4, .offset = offsetof(VertexCharacter, color)},
+                },
+                .bindings = {{.binding = 0, .type = rhi::BindingType::UniformBuffer, .stages = rhi::kGraphicsStages},
+                             {.binding = 1, .type = rhi::BindingType::Texture, .stages = rhi::ShaderStage::Fragment}},
+                .topology = rhi::Topology::TriangleStrip,
+                .blend = rhi::BlendState::alpha(),
+                .debug_name = "Font Renderer Pipeline",
+            });
         }
-        
+
 #ifdef AUROREENGINE_USE_HARFBUZZ
         struct HBGlyph {
             glm::ivec2 atlasPos;
@@ -843,6 +692,8 @@ export class font_renderer {
             return result;
         }
 #endif
+        rhi::Device* rhiDevice;
+        // Loader textures and atlas staging are still Vulkan objects.
         vk::Device device;
         vma::Allocator allocator;
         std::string fontName;
@@ -850,8 +701,6 @@ export class font_renderer {
         std::vector<std::string> fallbackFonts;
         int fontSize;
 
-        bool compat_mode{};
-        vk::SampleCountFlagBits last_sample_count{vk::SampleCountFlagBits::e1};
 
 #ifdef AUROREENGINE_USE_HARFBUZZ
         struct PositionedGlyph { detail::font_shaper::glyph_id glyph; float x_offset,y_offset,advance; };
@@ -901,11 +750,23 @@ export class font_renderer {
         std::unique_ptr<detail::font_shaper> shaper;
         std::shared_ptr<GlyphAtlas> atlas;
         std::unordered_set<detail::font_shaper::glyph_id> pendingGlyphs;
-        vma::UniqueBuffer glyphStagingBuf;
+        struct GlyphStagingChunk {
+            // Destruction order: unmap, destroy buffer, then free allocation.
+            vma::UniqueAllocation alloc;
+            vma::UniqueBuffer buffer;
+            std::unique_ptr<vma::MemoryMapping> map;
+        };
+        std::vector<GlyphStagingChunk> retiredGlyphStaging;
         vma::UniqueAllocation glyphStagingAlloc;
+        vma::UniqueBuffer glyphStagingBuf;
         std::unique_ptr<vma::MemoryMapping> glyphStagingMap;
         vk::DeviceSize glyphStagingSize{}, glyphStagingUsed{};
 #endif
+
+        int atlasWidthOverride{};
+        int atlasHeightOverride{};
+        size_t maxGlyphsOverride{};
+        size_t maxGlyphs{};
 
         struct GlyphMetrics {
             glm::ivec2 atlasPos;     // top-left in atlas (pixels)
@@ -934,32 +795,14 @@ export class font_renderer {
             glm::vec4 fade_bounds;
             glm::vec4 fade_values;
         };
-        std::vector<VertexCharacter*> vertexPointers;
-        std::vector<aligned_wrapper<TextUniform>> uniformPointers;
-        vk::DeviceSize uniformStride{};
+        std::vector<VertexCharacter> glyphScratch;
 
         double aspectRatio;
 
         std::unique_ptr<texture> fontTexture;
         std::shared_future<void> textureReady;
-        vk::UniqueSampler sampler;
-
-        vk::UniquePipelineLayout pipelineLayout;
-        UniquePipelineMap pipelines;
-
-        vk::UniqueDescriptorSetLayout descriptorLayout;
-        vk::UniqueDescriptorPool descriptorPool;
-        std::vector<vk::DescriptorSet> descriptorSets;
-
-        std::vector<vma::UniqueBuffer> uniformBuffers;
-        std::vector<vma::UniqueAllocation> uniformMemories;
-        std::vector<vk::DeviceSize> uniformOffsets;
-        std::vector<vma::MemoryMapping> uniformMappings;
-
-        std::vector<vma::UniqueBuffer> vertexBuffers;
-        std::vector<vma::UniqueAllocation> vertexMemories;
-        std::vector<uint32_t> vertexOffsets;
-        std::vector<vma::MemoryMapping> vertexMappings;
+        rhi::Sampler sampler;
+        rhi::Pipeline pipeline;
 };
 
 }
