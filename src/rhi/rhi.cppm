@@ -11,7 +11,9 @@ module;
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <atomic>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <optional>
 #include <span>
@@ -295,17 +297,28 @@ public:
   [[nodiscard]] SampleCount samples() const noexcept { return samples_; }
   [[nodiscard]] bool has_depth() const noexcept { return depth_; }
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(pass_); }
-  bool operator==(const PassRef &o) const noexcept { return pass_ == o.pass_; }
+  bool operator==(const PassRef &o) const noexcept { return key() == o.key(); }
 
 private:
-  PassRef(vk::RenderPass pass, SampleCount samples, bool depth)
-      : pass_(pass), samples_(samples), depth_(depth) {}
+  PassRef(vk::RenderPass pass, SampleCount samples, bool depth, std::uint64_t id = 0)
+      : pass_(pass), samples_(samples), depth_(depth), id_(id) {}
+  // Drivers may reuse a destroyed render pass's handle, so RHI-created passes
+  // carry a process-unique id and every variant key includes the layout.
+  using Key = std::tuple<vk::RenderPass, std::uint64_t, SampleCount, bool>;
+  [[nodiscard]] Key key() const noexcept { return {pass_, id_, samples_, depth_}; }
+  static std::uint64_t next_id() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return ++counter;
+  }
   vk::RenderPass pass_{};
   SampleCount samples_{SampleCount::e1};
   bool depth_{false};
+  std::uint64_t id_{0};
   friend class Pipeline;
   friend class CommandList;
   friend class RenderTarget;
+  friend class PresentTarget;
+  friend class Device;
   friend struct interop_access;
 };
 
@@ -483,6 +496,9 @@ export struct RenderTargetDesc {
   PixelFormat sampled_format{PixelFormat::Undefined};
   // Extra color usage, e.g. TransferDst to upload into the target directly.
   TextureUsageFlags color_usage{};
+  // With depth_format: allocate the depth image only on ensure_depth(); until
+  // then only the color pass can begin.
+  bool depth_on_demand{false};
   std::string debug_name{};
 };
 
@@ -494,9 +510,11 @@ public:
   RenderTarget(RenderTarget &&) noexcept = default;
   RenderTarget &operator=(RenderTarget &&) noexcept = default;
 
-  [[nodiscard]] PassRef pass() const noexcept {
-    return PassRef(pass_.get(), desc_.samples, desc_.depth_format != PixelFormat::Undefined);
-  }
+  // The pass with depth when the target has a depth format, else color only.
+  [[nodiscard]] PassRef pass() const noexcept { return depth_pass_ ? depth_pass() : color_pass(); }
+  [[nodiscard]] PassRef color_pass() const noexcept { return PassRef(pass_.get(), desc_.samples, false, pass_id_); }
+  [[nodiscard]] PassRef depth_pass() const noexcept { return PassRef(depth_pass_.get(), desc_.samples, true, depth_pass_id_); }
+  [[nodiscard]] bool depth_ready() const noexcept { return static_cast<bool>(depth_framebuffer_); }
   [[nodiscard]] TextureRef color() const noexcept { return color_.ref(); }
   [[nodiscard]] Extent2D extent() const noexcept { return desc_.extent; }
   [[nodiscard]] const RenderTargetDesc &desc() const noexcept { return desc_; }
@@ -508,9 +526,49 @@ private:
   Texture msaa_{};
   Texture depth_{};
   vk::UniqueImageView attachment_view_{}; // storage-format view when sampled_format differs
-  vk::UniqueRenderPass pass_{};
+  vk::UniqueImageView msaa_alias_view_{}; // MSAA image in sampled_format, for a shared present pass
+  vk::UniqueRenderPass pass_{};            // color (+ resolve)
+  vk::UniqueRenderPass depth_pass_{};      // color (+ resolve) + depth
   vk::UniqueFramebuffer framebuffer_{};
+  vk::UniqueFramebuffer depth_framebuffer_{};
+  std::uint64_t pass_id_{0}, depth_pass_id_{0};
   friend class Device;
+  friend class CommandList;
+  friend struct interop_access;
+};
+
+export struct PresentTargetDesc {
+  SampleCount samples{SampleCount::e1};
+  // Reuse this target's multisampled image instead of allocating another
+  // (same extent and samples; it must have been created with a sampled_format
+  // matching the presentation format).
+  const RenderTarget *share_msaa{nullptr};
+  std::string debug_name{};
+};
+
+// The window's presentation images as a render target: one framebuffer per
+// image, an optional MSAA attachment resolving into the image, which leaves
+// the pass ready for presentation (or the window's readback).
+export class PresentTarget {
+public:
+  PresentTarget() = default;
+  PresentTarget(PresentTarget &&) noexcept = default;
+  PresentTarget &operator=(PresentTarget &&) noexcept = default;
+
+  [[nodiscard]] PassRef pass() const noexcept { return PassRef(pass_.get(), desc_.samples, false, pass_id_); }
+  [[nodiscard]] Extent2D extent() const noexcept { return extent_; }
+  [[nodiscard]] std::uint32_t image_count() const noexcept { return static_cast<std::uint32_t>(framebuffers_.size()); }
+  [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(pass_); }
+
+private:
+  PresentTargetDesc desc_{};
+  Extent2D extent_{};
+  vk::Format format_{};
+  vk::ImageLayout final_layout_{};
+  Texture msaa_{};
+  vk::UniqueRenderPass pass_{};
+  std::vector<vk::UniqueFramebuffer> framebuffers_{};
+  std::uint64_t pass_id_{0};
   friend class CommandList;
   friend struct interop_access;
 };
@@ -548,7 +606,7 @@ public:
   void prepare(std::initializer_list<PassRef> passes) {
     prepare(std::span<const PassRef>(passes.begin(), passes.size()));
   }
-  [[nodiscard]] bool prepared_for(PassRef p) const noexcept { return variants_.contains(p.pass_); }
+  [[nodiscard]] bool prepared_for(PassRef p) const noexcept { return variants_.contains(p.key()); }
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(layout_); }
   [[nodiscard]] const PipelineDesc &desc() const noexcept { return desc_; }
 
@@ -562,7 +620,7 @@ private:
   vk::UniqueShaderModule fragment_{};
   vk::UniqueDescriptorSetLayout set_layout_{};
   vk::UniquePipelineLayout layout_{};
-  std::map<vk::RenderPass, vk::UniquePipeline> variants_{};
+  std::map<PassRef::Key, vk::UniquePipeline> variants_{};
   std::uint32_t max_binding_{0};
   friend class Device;
   friend class CommandList;
@@ -570,7 +628,7 @@ private:
 
 vk::Pipeline Pipeline::variant(PassRef pass) {
   if (!pass) throw std::logic_error("rhi::Pipeline '" + desc_.debug_name + "' used outside a render pass");
-  if (auto it = variants_.find(pass.pass_); it != variants_.end()) return it->second.get();
+  if (auto it = variants_.find(pass.key()); it != variants_.end()) return it->second.get();
 
   const std::array stages{
       vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, vertex_.get(), desc_.vertex.entry),
@@ -615,7 +673,7 @@ vk::Pipeline Pipeline::variant(PassRef pass) {
     throw std::runtime_error("rhi: failed to create pipeline '" + desc_.debug_name + "'");
   auroreengine::debugName(device_, result.value.get(), desc_.debug_name);
   auto handle = result.value.get();
-  variants_.emplace(pass.pass_, std::move(result.value));
+  variants_.emplace(pass.key(), std::move(result.value));
   return handle;
 }
 
@@ -761,12 +819,16 @@ export class CommandList {
 public:
   static constexpr std::uint32_t kMaxBindings = 16;
 
-  void begin_pass(RenderTarget &target, std::span<const ClearValue> clears = {}) {
+  // `with_depth` selects the target's depth pass (when it has one); a
+  // depth_on_demand target needs Device::ensure_depth() first.
+  void begin_pass(RenderTarget &target, std::span<const ClearValue> clears = {}, bool with_depth = true) {
     if (pass_) throw std::logic_error("rhi::CommandList::begin_pass while a pass is active");
     std::array<vk::ClearValue, 3> values{};
     std::uint32_t count = 0;
     const bool msaa = target.desc_.samples != SampleCount::e1;
-    const bool depth = target.desc_.depth_format != PixelFormat::Undefined;
+    const bool depth = with_depth && target.depth_pass_;
+    if (depth && !target.depth_framebuffer_)
+      throw std::logic_error("rhi: depth pass of '" + target.desc_.debug_name + "' begun before ensure_depth()");
     const auto color_clear = clears.empty() ? ClearValue{} : clears[0];
     values[count++].color = vk::ClearColorValue(color_clear.color.f32);
     if (msaa) values[count++].color = vk::ClearColorValue(color_clear.color.f32);
@@ -774,13 +836,29 @@ public:
       const auto d = clears.size() > 1 ? clears[1] : ClearValue::depth_stencil();
       values[count++].depthStencil = vk::ClearDepthStencilValue(d.depth_value, d.stencil_value);
     }
-    cmd_.beginRenderPass(vk::RenderPassBeginInfo(target.pass_.get(), target.framebuffer_.get(),
+    cmd_.beginRenderPass(vk::RenderPassBeginInfo(depth ? target.depth_pass_.get() : target.pass_.get(),
+                                                 depth ? target.depth_framebuffer_.get() : target.framebuffer_.get(),
                                                  vk::Rect2D({0, 0}, {target.desc_.extent.width, target.desc_.extent.height}),
                                                  count, values.data()),
                          vk::SubpassContents::eInline);
     target.color_.layout_ = vk::ImageLayout::eShaderReadOnlyOptimal;
-    pass_ = target.pass();
+    pass_ = depth ? target.depth_pass() : target.color_pass();
     extent_ = target.desc_.extent;
+    owns_pass_ = true;
+    pipeline_ = nullptr;
+    set_viewport_scissor(extent_);
+  }
+
+  void begin_pass(PresentTarget &target, std::uint32_t image, ClearValue clear = {}) {
+    if (pass_) throw std::logic_error("rhi::CommandList::begin_pass while a pass is active");
+    if (image >= target.framebuffers_.size()) throw std::out_of_range("rhi: present image index out of range");
+    const std::array<vk::ClearValue, 2> values{vk::ClearColorValue(clear.color.f32), vk::ClearColorValue(clear.color.f32)};
+    cmd_.beginRenderPass(vk::RenderPassBeginInfo(target.pass_.get(), target.framebuffers_[image].get(),
+                                                 vk::Rect2D({0, 0}, {target.extent_.width, target.extent_.height}),
+                                                 target.desc_.samples != SampleCount::e1 ? 2u : 1u, values.data()),
+                         vk::SubpassContents::eInline);
+    pass_ = target.pass();
+    extent_ = target.extent_;
     owns_pass_ = true;
     pipeline_ = nullptr;
     set_viewport_scissor(extent_);
@@ -945,6 +1023,17 @@ public:
   Device(const Device &) = delete;
   Device &operator=(const Device &) = delete;
 
+  struct MemoryBudget { std::uint64_t usage{}, budget{}; };
+  // Device memory in use and available to this process, summed over heaps.
+  [[nodiscard]] MemoryBudget memory_budget() const {
+    MemoryBudget out;
+    for (const auto &heap : allocator_.getHeapBudgets()) {
+      out.usage += heap.usage;
+      out.budget += heap.budget;
+    }
+    return out;
+  }
+
   // Called by the window after the frame slot's in-flight fence completes.
   void begin_frame(std::uint32_t slot) {
     arena_.begin_frame(slot);
@@ -1010,7 +1099,9 @@ public:
     return out;
   }
 
-  [[nodiscard]] RenderTarget create_render_target(RenderTargetDesc d) {
+  // `reuse`: a target being replaced (a resize, say). When its layout matches
+  // the new one its passes carry over, so pipeline variants stay valid.
+  [[nodiscard]] RenderTarget create_render_target(RenderTargetDesc d, RenderTarget *reuse = nullptr) {
     RenderTarget rt;
     const bool msaa = d.samples != SampleCount::e1;
     const bool depth = d.depth_format != PixelFormat::Undefined;
@@ -1026,12 +1117,16 @@ public:
     if (msaa) {
       rt.msaa_ = create_texture({.extent = d.extent, .format = d.color_format,
                                  .usage = TextureUsageFlags(TextureUsage::ColorAttachment) | TextureUsage::TransientMsaa,
-                                 .samples = d.samples, .debug_name = d.debug_name + " MSAA"});
-    }
-    if (depth) {
-      rt.depth_ = create_texture({.extent = d.extent, .format = d.depth_format,
-                                  .usage = TextureUsageFlags(TextureUsage::DepthAttachment) | TextureUsage::TransientMsaa,
-                                  .samples = d.samples, .debug_name = d.debug_name + " Depth"});
+                                 .samples = d.samples, .view_format = d.sampled_format,
+                                 .debug_name = d.debug_name + " MSAA"});
+      if (d.sampled_format != PixelFormat::Undefined && d.sampled_format != d.color_format) {
+        // msaa_.view_ is in sampled_format; attach through the storage format
+        // and keep the sampled-format view for a sharing present pass.
+        rt.msaa_alias_view_ = std::move(rt.msaa_.view_);
+        rt.msaa_.view_ = device_.createImageViewUnique(vk::ImageViewCreateInfo(
+            {}, rt.msaa_.image_, vk::ImageViewType::e2D, detail::to_vk(d.color_format), {},
+            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+      }
     }
 
     // Color is always sampled afterwards: it enters and leaves the pass in
@@ -1062,9 +1157,6 @@ public:
                                vk::AttachmentStoreOp::eDontCare, vk::ImageLayout::eUndefined,
                                vk::ImageLayout::eDepthStencilAttachmentOptimal);
     }
-    vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, {}, msaa ? msaa_ref : single_ref, {},
-                                   depth ? &depth_ref : nullptr);
-    if (msaa) subpass.pResolveAttachments = &single_ref;
     const auto attach_stages = vk::PipelineStageFlagBits::eColorAttachmentOutput |
                                vk::PipelineStageFlagBits::eEarlyFragmentTests |
                                vk::PipelineStageFlagBits::eLateFragmentTests;
@@ -1072,24 +1164,70 @@ public:
                                vk::AccessFlagBits::eDepthStencilAttachmentRead |
                                vk::AccessFlagBits::eDepthStencilAttachmentWrite;
     const std::array dependencies{
+        // Earlier sampling and transfer reads of the color image finish first.
         vk::SubpassDependency(vk::SubpassExternal, 0,
-                              vk::PipelineStageFlagBits::eFragmentShader | attach_stages, attach_stages,
+                              vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer | attach_stages,
+                              attach_stages,
                               vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentWrite, attach_access),
         vk::SubpassDependency(0, vk::SubpassExternal, attach_stages,
-                              vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eVertexShader,
-                              vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead),
+                              vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eVertexShader |
+                                  vk::PipelineStageFlagBits::eTransfer,
+                              vk::AccessFlagBits::eColorAttachmentWrite,
+                              vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead),
     };
-    rt.pass_ = device_.createRenderPassUnique(vk::RenderPassCreateInfo({}, attachments, subpass, dependencies));
+    const auto make_pass = [&](bool with_depth) {
+      vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, {}, msaa ? msaa_ref : single_ref, {},
+                                     with_depth ? &depth_ref : nullptr);
+      if (msaa) subpass.pResolveAttachments = &single_ref;
+      const auto count = static_cast<std::uint32_t>(attachments.size()) - (depth && !with_depth ? 1u : 0u);
+      return device_.createRenderPassUnique(
+          vk::RenderPassCreateInfo({}, count, attachments.data(), 1, &subpass,
+                                   static_cast<std::uint32_t>(dependencies.size()), dependencies.data()));
+    };
+    const bool compatible = reuse && reuse->pass_ && reuse->desc_.color_format == d.color_format &&
+                            reuse->desc_.depth_format == d.depth_format && reuse->desc_.samples == d.samples &&
+                            reuse->desc_.color_load == d.color_load && reuse->desc_.depth_load == d.depth_load;
+    if (compatible) {
+      rt.pass_ = std::move(reuse->pass_);
+      rt.pass_id_ = reuse->pass_id_;
+      rt.depth_pass_ = std::move(reuse->depth_pass_);
+      rt.depth_pass_id_ = reuse->depth_pass_id_;
+      reuse->framebuffer_.reset();
+      reuse->depth_framebuffer_.reset();
+    } else {
+      rt.pass_ = make_pass(false);
+      rt.pass_id_ = PassRef::next_id();
+      if (depth) {
+        rt.depth_pass_ = make_pass(true);
+        rt.depth_pass_id_ = PassRef::next_id();
+      }
+    }
 
     std::vector<vk::ImageView> views{rt.attachment_view_ ? rt.attachment_view_.get() : rt.color_.view_.get()};
     if (msaa) views.push_back(rt.msaa_.view_.get());
-    if (depth) views.push_back(rt.depth_.view_.get());
     rt.framebuffer_ = device_.createFramebufferUnique(
         vk::FramebufferCreateInfo({}, rt.pass_.get(), views, d.extent.width, d.extent.height, 1));
     if (!d.debug_name.empty()) auroreengine::debugName(device_, rt.pass_.get(), d.debug_name + " Pass");
     rt.desc_ = std::move(d);
+    if (depth && !rt.desc_.depth_on_demand) ensure_depth(rt);
     return rt;
   }
+
+  // Allocates the depth image and framebuffer of a depth_on_demand target.
+  void ensure_depth(RenderTarget &rt) {
+    const auto &d = rt.desc_;
+    if (d.depth_format == PixelFormat::Undefined) throw std::logic_error("rhi: render target has no depth format");
+    if (rt.depth_framebuffer_) return;
+    rt.depth_ = create_texture({.extent = d.extent, .format = d.depth_format,
+                                .usage = TextureUsageFlags(TextureUsage::DepthAttachment) | TextureUsage::TransientMsaa,
+                                .samples = d.samples, .debug_name = d.debug_name + " Depth"});
+    std::vector<vk::ImageView> views{rt.attachment_view_ ? rt.attachment_view_.get() : rt.color_.view_.get()};
+    if (d.samples != SampleCount::e1) views.push_back(rt.msaa_.view_.get());
+    views.push_back(rt.depth_.view_.get());
+    rt.depth_framebuffer_ = device_.createFramebufferUnique(
+        vk::FramebufferCreateInfo({}, rt.depth_pass_.get(), views, d.extent.width, d.extent.height, 1));
+  }
+
 
   [[nodiscard]] Pipeline create_pipeline(PipelineDesc d) {
     Pipeline p;
@@ -1311,6 +1449,71 @@ struct interop_access {
   static vk::Buffer buffer(const Buffer &b) { return b.buffer_; }
   static vk::Sampler sampler(const Sampler &s) { return s.sampler_.get(); }
   static vk::Device device(const Device &d) { return d.device_; }
+  static PresentTarget present_target(Device &device, std::span<const vk::ImageView> views, vk::Format format,
+                                      vk::Extent2D extent, vk::ImageLayout final_layout, PresentTargetDesc desc,
+                                      PresentTarget *reuse) {
+    PresentTarget out;
+    out.format_ = format;
+    out.final_layout_ = final_layout;
+    const auto dev = device.device_;
+    const bool msaa = desc.samples != SampleCount::e1;
+    out.extent_ = Extent2D{extent.width, extent.height};
+    vk::ImageView msaa_view{};
+    if (msaa) {
+      if (desc.share_msaa) {
+        const auto &shared = *desc.share_msaa;
+        const auto shared_format = shared.msaa_alias_view_ ? shared.desc_.sampled_format : shared.desc_.color_format;
+        if (shared.desc_.samples != desc.samples || shared.desc_.extent.width != extent.width ||
+            shared.desc_.extent.height != extent.height || detail::to_vk(shared_format) != format)
+          throw std::logic_error("rhi: present target cannot share an incompatible MSAA image");
+        msaa_view = shared.msaa_alias_view_ ? shared.msaa_alias_view_.get() : shared.msaa_.view_.get();
+      } else {
+        out.msaa_ = device.create_texture({.extent = out.extent_, .format = detail::from_vk(format),
+                                           .usage = TextureUsageFlags(TextureUsage::ColorAttachment) | TextureUsage::TransientMsaa,
+                                           .samples = desc.samples, .debug_name = desc.debug_name + " MSAA"});
+        msaa_view = out.msaa_.view_.get();
+      }
+    }
+    std::vector<vk::AttachmentDescription> attachments;
+    if (msaa) {
+      attachments.emplace_back(vk::AttachmentDescriptionFlags{}, format, detail::to_vk(desc.samples),
+                               vk::AttachmentLoadOp::eClear, vk::AttachmentStoreOp::eDontCare,
+                               vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
+                               vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal);
+    }
+    attachments.emplace_back(vk::AttachmentDescriptionFlags{}, format, vk::SampleCountFlagBits::e1,
+                             msaa ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eClear,
+                             vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare,
+                             vk::AttachmentStoreOp::eDontCare, vk::ImageLayout::eUndefined, final_layout);
+    const vk::AttachmentReference color_ref(0, vk::ImageLayout::eColorAttachmentOptimal);
+    const vk::AttachmentReference resolve_ref(1, vk::ImageLayout::eColorAttachmentOptimal);
+    vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, {}, color_ref);
+    if (msaa) subpass.pResolveAttachments = &resolve_ref;
+    const vk::SubpassDependency dependency(
+        vk::SubpassExternal, 0,
+        vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eFragmentShader |
+            vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eColorAttachmentWrite,
+        vk::AccessFlagBits::eColorAttachmentWrite);
+    if (reuse && reuse->pass_ && reuse->format_ == format && reuse->final_layout_ == final_layout &&
+        reuse->desc_.samples == desc.samples) {
+      reuse->framebuffers_.clear();
+      out.pass_ = std::move(reuse->pass_);
+      out.pass_id_ = reuse->pass_id_;
+    } else {
+      out.pass_ = dev.createRenderPassUnique(vk::RenderPassCreateInfo({}, attachments, subpass, dependency));
+      out.pass_id_ = PassRef::next_id();
+    }
+    for (const auto view : views) {
+      const std::array<vk::ImageView, 2> fb_views{msaa ? msaa_view : view, view};
+      out.framebuffers_.push_back(dev.createFramebufferUnique(
+          vk::FramebufferCreateInfo({}, out.pass_.get(), msaa ? 2u : 1u, fb_views.data(), extent.width, extent.height, 1)));
+    }
+    if (!desc.debug_name.empty()) auroreengine::debugName(dev, out.pass_.get(), desc.debug_name + " Pass");
+    out.desc_ = std::move(desc);
+    return out;
+  }
   static vma::Allocator allocator(const Device &d) { return d.allocator_; }
 };
 
@@ -1321,6 +1524,12 @@ export TextureRef texture_ref(const auroreengine::texture &t) {
 }
 
 export namespace interop {
+// Engine-internal: builds a PresentTarget over the window's presentation images.
+inline PresentTarget create_present_target(Device &device, std::span<const vk::ImageView> views, vk::Format format,
+                                           vk::Extent2D extent, vk::ImageLayout final_layout, PresentTargetDesc desc,
+                                           PresentTarget *reuse = nullptr) {
+  return interop_access::present_target(device, views, format, extent, final_layout, std::move(desc), reuse);
+}
 inline PassRef wrap_pass(vk::RenderPass pass, vk::SampleCountFlagBits samples, bool depth = false) {
   return interop_access::pass(pass, detail::from_vk(samples), depth);
 }

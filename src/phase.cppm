@@ -12,6 +12,7 @@ module;
 export module auroreengine:phase;
 
 import :resource_loader;
+import :rhi;
 
 import vulkan_hpp;
 import vma;
@@ -38,6 +39,7 @@ export class phase
                 if (!commandBuffers.empty()) {
                     device.resetCommandPool(pool.get(), vk::CommandPoolResetFlagBits::eReleaseResources);
                 }
+                prepare_frames(static_cast<std::uint32_t>(imageCount));
                 return;
             }
             if (!commandBuffers.empty()) {
@@ -47,12 +49,20 @@ export class phase
             if (imageCount != 0) {
                 commandBuffers = device.allocateCommandBuffers(vk::CommandBufferAllocateInfo(pool.get(), vk::CommandBufferLevel::ePrimary, imageCount));
             }
+            prepare_frames(static_cast<std::uint32_t>(imageCount));
         }
+        // Backend-neutral alternative to prepare(): called by it after the
+        // command lists are ready, for `image_count` presentation images.
+        virtual void prepare_frames(std::uint32_t image_count) {}
         virtual void init() {}
         // Main-thread lifecycle work after input and before frame throttling or
         // minimized-window rendering is skipped. Do not record GPU commands here.
         virtual void after_events() {}
-        virtual void render(int frame, vk::Semaphore imageAvailable, vk::Semaphore renderFinished, vk::Fence fence) {}
+        // Default: records render_frame() into the slot's command list and
+        // submits it against the presentation semaphores.
+        virtual void render(int frame, vk::Semaphore imageAvailable, vk::Semaphore renderFinished, vk::Fence fence);
+        // Record one frame; `frame` is the presentation image and slot index.
+        virtual void render_frame(rhi::CommandList& commands, std::uint32_t frame) {}
 
         void waitLoad() {
             for(auto& f : loadingFutures)
@@ -101,6 +111,9 @@ export class phase
         // Managed resources
         vk::UniqueCommandPool pool;
         std::vector<vk::CommandBuffer> commandBuffers;
+
+        // The presentation images as a render target (see rhi::PresentTarget).
+        rhi::PresentTarget create_present_target(rhi::PresentTargetDesc desc, rhi::PresentTarget* reuse = nullptr) const;
 
         // Externally synchronize submissions shared with resource-loader workers.
         void submit_graphics(const vk::SubmitInfo& info, vk::Fence fence = {});
