@@ -20,6 +20,7 @@ set(MODULE_SOURCES
   rhi/types.cppm
   rhi/rhi.cppm
   services/backdrop_blur.cppm
+  services/one_shot_player.cppm
   services/texture_cache.cppm
   services/video_surface.cppm
   shaders.cppm
@@ -67,6 +68,8 @@ target_link_libraries(auroreengine PUBLIC
   ${PROJECT_NAME}_vmaModule
 )
 target_link_libraries(auroreengine PUBLIC Freetype::Freetype)
+# Header-only aurore/ contracts (audio, input) that engine services implement.
+target_link_libraries(auroreengine PUBLIC Aurore::Core)
 
 target_compile_definitions(auroreengine PUBLIC AUROREENGINE_BACKEND_${AUROREENGINE_BACKEND}=1)
 

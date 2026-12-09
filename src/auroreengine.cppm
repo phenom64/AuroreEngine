@@ -15,6 +15,7 @@ export import :phase;
 export import :resource_loader;
 export import :rhi;
 export import :backdrop_blur;
+export import :one_shot_player;
 export import :texture_cache;
 export import :video_surface;
 export import :texture;
