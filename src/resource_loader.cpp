@@ -15,6 +15,9 @@ module;
 #include <format>
 #include <fstream>
 #include <istream>
+#include <iterator>
+#include <optional>
+#include <span>
 #include <mutex>
 #include <memory>
 #include <sstream>
@@ -113,6 +116,44 @@ namespace auroreengine {
         if(std::holds_alternative<std::filesystem::path>(task.src) ||
             (std::holds_alternative<LoadDataView>(task.src) && std::get<LoadDataView>(task.src).type != "RAW"))
         {
+            // Packed RGBA8 pixels to upload in place of the surface: a capped
+            // load's own decode, or the surface reduced to the cap.
+            std::optional<decoded_image> reduced;
+            if(task.max_edge && task.decoder) {
+                try {
+                    std::vector<std::uint8_t> file;
+                    std::span<const std::uint8_t> bytes;
+                    if(const auto* path = std::get_if<std::filesystem::path>(&task.src)) {
+                        std::ifstream in(*path, std::ios::binary);
+                        file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                        bytes = file;
+                    } else {
+                        bytes = std::get<LoadDataView>(task.src).data;
+                    }
+                    if(!bytes.empty()) reduced = (*task.decoder)(bytes, task.max_edge);
+                    if(reduced && (reduced->width <= 0 || reduced->height <= 0 ||
+                        reduced->rgba.size() < static_cast<std::size_t>(reduced->width) * static_cast<std::size_t>(reduced->height) * 4))
+                        reduced.reset();
+                } catch(const std::exception& error) {
+                    spdlog::warn("[Resource Loader {}] Scaled decode of {} failed ({}); using the built-in decoder", index, name, error.what());
+                    reduced.reset();
+                }
+            }
+            // Brings a decoded image down to the cap when the decoder could
+            // only get close (JPEG scales by powers of two).
+            const auto cap = [&](const std::uint8_t* pixels, int width, int height, std::size_t pitch) -> std::optional<decoded_image> {
+                const auto [w, h] = detail::fit_edge(static_cast<std::size_t>(width), static_cast<std::size_t>(height), task.max_edge);
+                if(w == static_cast<std::size_t>(width) && h == static_cast<std::size_t>(height)) return std::nullopt;
+                decoded_image out{static_cast<int>(w), static_cast<int>(h), {}};
+                out.rgba = detail::downscale_rgba({pixels, (static_cast<std::size_t>(height) - 1) * pitch + static_cast<std::size_t>(width) * 4},
+                    static_cast<std::size_t>(width), static_cast<std::size_t>(height), pitch, w, h);
+                return out;
+            };
+            if(reduced) {
+                if(auto smaller = cap(reduced->rgba.data(), reduced->width, reduced->height, static_cast<std::size_t>(reduced->width) * 4))
+                    reduced = std::move(smaller);
+            }
+
             sdl::unique_surface surface;
             auto upload_transparent_fallback = [&]() {
                 if(!check_state(index, task)) {
@@ -131,7 +172,10 @@ namespace auroreengine {
                 return true;
             };
 
-            if(std::holds_alternative<std::filesystem::path>(task.src))
+            if(reduced)
+            {
+            }
+            else if(std::holds_alternative<std::filesystem::path>(task.src))
             {
                 const auto& path = std::get<std::filesystem::path>(task.src);
                 const auto text=path.u8string();
@@ -144,7 +188,20 @@ namespace auroreengine {
                 sdl::unique_rwops rwops = sdl::unique_rwops{sdl::RWFromConstMem(data.data.data(), data.data.size())};
                 surface = sdl::unique_surface{sdl::image::LoadTyped_RW(rwops.get(), 0, data.type.empty() ? nullptr : data.type.c_str())};
             }
-            if(!surface)
+            if(reduced)
+            {
+                if(!check_state(index, task)) return false;
+                {
+                    std::scoped_lock<std::mutex> guard(lock);
+                    if(tex->imageView && (tex->width != reduced->width || tex->height != reduced->height))
+                        throw std::invalid_argument("Decoded image dimensions do not match the preallocated texture");
+                    tex->create_image(reduced->width, reduced->height);
+                }
+                const auto layout = validate_dimensions(reduced->width, reduced->height);
+                ensure_staging(layout.bytes);
+                upload_to_allocation(allocator, allocation, reduced->rgba.data(), layout.bytes);
+            }
+            else if(!surface)
             {
                 spdlog::error("[Resource Loader {}] Failed to load image {}; using transparent fallback", index, name);
                 if(!upload_transparent_fallback())
@@ -153,7 +210,11 @@ namespace auroreengine {
             else
             {
                 bool fallbackUploaded = false;
-                validate_dimensions(surface->w,surface->h);
+                {
+                    const auto [w, h] = detail::fit_edge(static_cast<std::size_t>(std::max(surface->w, 0)),
+                        static_cast<std::size_t>(std::max(surface->h, 0)), task.max_edge);
+                    validate_dimensions(static_cast<int>(w), static_cast<int>(h));
+                }
                 if(surface->format->format != sdl::PixelFormatEnumVales::RGBA32)
                 {
                     sdl::unique_surface newSurface = sdl::unique_surface{sdl::ConvertSurfaceFormat(surface.get(), sdl::PixelFormatEnumVales::RGBA32, 0)};
@@ -167,7 +228,26 @@ namespace auroreengine {
                     }
                 }
 
-                if(!fallbackUploaded)
+                std::optional<decoded_image> shrunk;
+                if(!fallbackUploaded && task.max_edge) {
+                    if(surface->pitch<=0)throw std::invalid_argument("Decoded image has an invalid row pitch");
+                    sdl::surface_lock pixels{surface.get()};
+                    shrunk = cap(static_cast<const std::uint8_t*>(pixels.pixels()), surface->w, surface->h, static_cast<std::size_t>(surface->pitch));
+                }
+                if(shrunk)
+                {
+                    if(!check_state(index, task))return false;
+                    {
+                        std::scoped_lock<std::mutex> guard(lock);
+                        if(tex->imageView&&(tex->width!=shrunk->width||tex->height!=shrunk->height))
+                            throw std::invalid_argument("Decoded image dimensions do not match the preallocated texture");
+                        tex->create_image(shrunk->width,shrunk->height);
+                    }
+                    const auto layout=validate_dimensions(shrunk->width,shrunk->height);
+                    ensure_staging(layout.bytes);
+                    upload_to_allocation(allocator,allocation,shrunk->rgba.data(),layout.bytes);
+                }
+                else if(!fallbackUploaded)
                 {
                     if(!check_state(index, task))return false;
                     {

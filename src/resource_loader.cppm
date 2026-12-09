@@ -5,6 +5,7 @@
  */
 module;
 
+#include <algorithm>
 #include <cstdint>
 #include <atomic>
 #include <chrono>
@@ -14,12 +15,14 @@ module;
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <variant>
+#include <vector>
 #include <version>
 
 export module auroreengine:resource_loader;
@@ -56,6 +59,16 @@ export struct LoadDataView {
 
     LoadDataView(std::span<const uint8_t> data, std::string_view type = "") : data(data), type(type) {}
 };
+// Decoded RGBA8 pixels, rows packed.
+export struct decoded_image {
+    int width{}, height{};
+    std::vector<std::uint8_t> rgba;
+};
+// Decodes an encoded image (JPEG, PNG, ...) at no more than max_edge pixels
+// on its longer side (0: full size). Returning nothing falls back to the
+// built-in decoder, which then downsamples. Called on loader threads.
+export using image_decoder = std::function<std::optional<decoded_image>(std::span<const std::uint8_t> bytes, std::uint32_t max_edge)>;
+
 struct LoadTask
 {
     LoadType type;
@@ -64,6 +77,10 @@ struct LoadTask
     std::promise<void> promise;
 
     std::shared_ptr<std::atomic<loading_state>> state = {};
+    // Longer-edge cap for decoded images (0: none) and the decoder in effect
+    // when the load was queued.
+    std::uint32_t max_edge = 0;
+    std::shared_ptr<const image_decoder> decoder = {};
 
     std::string source_name() const;
 };
@@ -131,21 +148,33 @@ export class resource_loader
             });
         }
 
+        // Caps every later image load at max_edge pixels on its longer side
+        // (0: none), e.g. for low-memory handhelds. Loads may set a smaller cap.
+        void set_max_texture_dimension(std::uint32_t max_edge) {
+            std::scoped_lock<std::mutex> l(lock);
+            maxTextureEdge = max_edge;
+        }
+        [[nodiscard]] std::uint32_t max_texture_dimension() const {
+            std::scoped_lock<std::mutex> l(lock);
+            return maxTextureEdge;
+        }
+        // Decoder used for capped loads; it can decode straight to the reduced
+        // size (JPEG DCT scaling, streamed PNG rows) instead of decoding the
+        // full image and shrinking it.
+        void set_image_decoder(image_decoder decoder) {
+            std::scoped_lock<std::mutex> l(lock);
+            imageDecoder = decoder ? std::make_shared<const image_decoder>(std::move(decoder)) : nullptr;
+        }
+        // Loads an image no larger than max_edge on its longer side (the
+        // loader-wide cap still applies when it is smaller).
+        std::future<void> loadTexture(texture* texture, std::filesystem::path path, std::uint32_t max_edge) {
+            return enqueue_image(texture, std::move(path), max_edge);
+        }
+        std::future<void> loadTexture(texture* texture, LoadDataView data, std::uint32_t max_edge) {
+            return enqueue_image(texture, data, max_edge);
+        }
         std::future<void> loadTexture(texture* texture, std::filesystem::path path) {
-            std::future<void> f;
-            {
-                std::scoped_lock<std::mutex> l(lock);
-
-                loading_state state = loading_state::none;
-                if(!texture->state->compare_exchange_strong(state, loading_state::queued)) {
-                    throw std::runtime_error("Texture is in invalid state");
-                }
-
-                tasks.push(LoadTask{.type = LoadType::Texture, .src = path, .dst = texture, .promise = std::promise<void>(), .state = texture->state});
-                f = tasks.back().promise.get_future();
-            }
-            cv.notify_one();
-            return f;
+            return enqueue_image(texture, std::move(path), 0);
         }
         std::future<void> loadTexture(texture* texture, LoaderFunction loader) {
             std::future<void> f;
@@ -173,7 +202,8 @@ export class resource_loader
                     throw std::runtime_error("Texture is in invalid state");
                 }
 
-                tasks.push(LoadTask{.type = LoadType::Texture, .src = data, .dst = texture, .promise = std::promise<void>(), .state = texture->state});
+                tasks.push(LoadTask{.type = LoadType::Texture, .src = data, .dst = texture, .promise = std::promise<void>(), .state = texture->state,
+                    .max_edge = data.type == "RAW" ? 0u : maxTextureEdge, .decoder = imageDecoder});
                 f = tasks.back().promise.get_future();
             }
             cv.notify_one();
@@ -237,8 +267,30 @@ export class resource_loader
         uint32_t transferFamily;
         uint32_t graphicsFamily;
 
-        std::mutex lock;
+        mutable std::mutex lock;
         std::recursive_mutex& queueLock;
+        std::uint32_t maxTextureEdge = 0;
+        std::shared_ptr<const image_decoder> imageDecoder;
+
+        // Caller holds no lock. The effective cap is the smaller non-zero of
+        // the load's own and the loader-wide one.
+        template<typename Source>
+        std::future<void> enqueue_image(texture* texture, Source source, std::uint32_t max_edge) {
+            std::future<void> f;
+            {
+                std::scoped_lock<std::mutex> l(lock);
+                loading_state state = loading_state::none;
+                if(!texture->state->compare_exchange_strong(state, loading_state::queued)) {
+                    throw std::runtime_error("Texture is in invalid state");
+                }
+                const auto edge = !max_edge ? maxTextureEdge : !maxTextureEdge ? max_edge : std::min(max_edge, maxTextureEdge);
+                tasks.push(LoadTask{.type = LoadType::Texture, .src = std::move(source), .dst = texture,
+                    .promise = std::promise<void>(), .state = texture->state, .max_edge = edge, .decoder = imageDecoder});
+                f = tasks.back().promise.get_future();
+            }
+            cv.notify_one();
+            return f;
+        }
         std::vector<std::thread> threads;
         std::queue<LoadTask> tasks;
         std::condition_variable cv;

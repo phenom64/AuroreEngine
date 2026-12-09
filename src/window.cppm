@@ -142,6 +142,10 @@ export struct window_config {
     bool fullscreen = true;
     std::map<std::string, std::string> sdl_hints{};
 
+    // Longer-edge cap for every decoded image texture (0: none); for
+    // low-memory devices. AUROREENGINE_MAX_TEXTURE_DIMENSION overrides it.
+    std::uint32_t max_texture_dimension = 0;
+
     bool headless = false;
     bool headless_terminal = false;
     std::filesystem::path headless_output_dir = "output";
@@ -1646,6 +1650,15 @@ export class window
                 queueFamilyIndices.graphicsFamily.value(),
                 queueFamilyIndices.graphicsFamily.value(),
                 std::vector<vk::Queue>{graphicsQueue}, queueLock);
+            {
+                auto edge = config.max_texture_dimension;
+                if(const char* value = std::getenv("AUROREENGINE_MAX_TEXTURE_DIMENSION"); value && *value)
+                    edge = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+                if(edge) {
+                    loader->set_max_texture_dimension(edge);
+                    spdlog::info("Image textures are capped at {} px on their longer edge", edge);
+                }
+            }
 
             if(config.headless || config.workaround_no_swapchain) {
                 swapchainFormat = vk::SurfaceFormatKHR{

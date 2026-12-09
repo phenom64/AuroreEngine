@@ -20,6 +20,7 @@ set(MODULE_SOURCES
   rhi/types.cppm
   rhi/rhi.cppm
   services/backdrop_blur.cppm
+  services/texture_cache.cppm
   services/video_surface.cppm
   shaders.cppm
   texture.cppm

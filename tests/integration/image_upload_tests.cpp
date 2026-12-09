@@ -41,6 +41,22 @@ int main() {
         const std::array<std::uint8_t,16> pixels{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
         std::array<std::uint8_t,16> copied{};pack_rgba_rows(copied,pixels,small);
         if(copied!=pixels)throw std::runtime_error("Small image regression");
+        // Capped loads: the longer edge lands on the cap, aspect is kept,
+        // and nothing smaller than the cap is touched.
+        if(fit_edge(4000,3000,1000)!=std::pair<std::size_t,std::size_t>{1000,750})throw std::runtime_error("Landscape fit");
+        if(fit_edge(3000,4000,1000)!=std::pair<std::size_t,std::size_t>{750,1000})throw std::runtime_error("Portrait fit");
+        if(fit_edge(640,480,1000)!=std::pair<std::size_t,std::size_t>{640,480})throw std::runtime_error("Uncapped fit");
+        if(fit_edge(10000,1,100)!=std::pair<std::size_t,std::size_t>{100,1})throw std::runtime_error("Thin fit keeps a row");
+        if(fit_edge(800,600,0)!=std::pair<std::size_t,std::size_t>{800,600})throw std::runtime_error("Zero cap");
+        // Area averaging: a 4x2 image of two 2x2 blocks halves to its block means,
+        // reading through a padded pitch.
+        std::vector<std::uint8_t> blocks(2*20,0);
+        for(std::size_t y=0;y<2;++y)for(std::size_t x=0;x<4;++x)for(std::size_t c=0;c<4;++c)
+            blocks[y*20+x*4+c]=static_cast<std::uint8_t>(x<2?(y==0?10:30):(c==3?255:200+x));
+        const auto half=downscale_rgba(blocks,4,2,20,2,1);
+        if(half!=std::vector<std::uint8_t>{20,20,20,20,203,203,203,255})throw std::runtime_error("Area average");
+        rejects([&]{downscale_rgba(blocks,4,2,20,5,1);});
+        rejects([&]{downscale_rgba(std::span(blocks).first(30),4,2,20,2,1);});
         std::cout<<"RGBA large-image row fidelity, bounds and overflow checks passed\n";
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
