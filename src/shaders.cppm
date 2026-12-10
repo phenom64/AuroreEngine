@@ -8,7 +8,6 @@ module;
 export module auroreengine:shaders;
 
 import :rhi;
-import vulkan_hpp;
 
 export namespace auroreengine::shaders {
 

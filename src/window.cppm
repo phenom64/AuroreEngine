@@ -517,6 +517,12 @@ export class window
         [[nodiscard]] bool offscreen_presentation_active() const noexcept {
             return offscreenPresentation;
         }
+        [[nodiscard]] rhi::PixelFormat present_format() const noexcept {
+            return rhi::interop::from_vk(swapchainFormat.format);
+        }
+        [[nodiscard]] rhi::Extent2D present_extent() const noexcept {
+            return {swapchainExtent.width, swapchainExtent.height};
+        }
         [[nodiscard]] graphics_device_info graphics_device() const { return detail::describe_device(physicalDevice); }
 
         // Enumerates graphics devices without opening a window (CLI system

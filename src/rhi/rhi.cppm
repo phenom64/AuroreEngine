@@ -376,6 +376,10 @@ public:
     std::memcpy(static_cast<std::byte *>(mapped_) + offset, data, size);
     allocator_.flushAllocation(allocation_, offset, size); // no-op on coherent memory
   }
+  void flush(std::size_t offset = 0, std::size_t size = 0) {
+    if (!allocation_) return;
+    allocator_.flushAllocation(allocation_, offset, size ? size : vk::WholeSize);
+  }
   // Makes GPU writes (read_back) visible to mapped() reads.
   void invalidate() { if (allocation_) allocator_.invalidateAllocation(allocation_, 0, vk::WholeSize); }
   template <typename T> void write(const T &value, std::size_t offset = 0) {
@@ -963,9 +967,10 @@ public:
   // Copies mip 0 / layer 0 into `destination` (tightly packed) and makes it
   // visible to the host once the submission completes. Outside a pass; the
   // texture needs TransferSrc usage.
-  // Whole-image replacement of an engine texture (loader-created) from
-  // tightly packed staging; marks it loaded. Outside a render pass.
+  // Whole-image or partial-region replacement of an engine texture (loader-created)
+  // from staging; marks it loaded. Outside a render pass.
   void upload(auroreengine::texture &texture, const Buffer &staging);
+  void upload(auroreengine::texture &texture, const Buffer &staging, std::span<const TextureUpload> regions);
   // Copies a single-sample target's color into a texture of the same size
   // and pixel size (e.g. RGBA8 Unorm into RGBA8 sRGB, bits unchanged).
   void copy(const RenderTarget &source, auroreengine::texture &destination);
@@ -1023,6 +1028,7 @@ public:
       : physical_(physical), device_(device), allocator_(allocator), cache_(cache) {
     arena_.init(device, frames_in_flight);
     const auto limits = physical.getProperties().limits;
+    non_coherent_atom_ = static_cast<std::size_t>(std::max<vk::DeviceSize>(limits.nonCoherentAtomSize, 1));
     ring_.init(allocator, device, frames_in_flight,
                static_cast<std::size_t>(std::max(limits.minUniformBufferOffsetAlignment,
                                                  limits.minStorageBufferOffsetAlignment)));
@@ -1325,6 +1331,7 @@ public:
   }
 
   [[nodiscard]] vk::Device native_device() const noexcept { return device_; }
+  [[nodiscard]] std::size_t non_coherent_atom_size() const noexcept { return non_coherent_atom_; }
 
 private:
   vk::DescriptorSet allocate_set(vk::DescriptorSetLayout layout) { return arena_.allocate(layout); }
@@ -1332,6 +1339,7 @@ private:
   vk::PhysicalDevice physical_{};
   vk::Device device_{};
   vma::Allocator allocator_{};
+  std::size_t non_coherent_atom_{64};
   vk::Queue queue_{};
   std::uint32_t queue_family_{};
   std::recursive_mutex *queue_lock_{};
@@ -1344,7 +1352,13 @@ private:
 };
 
 void CommandList::upload(auroreengine::texture &tex, const Buffer &staging) {
+  const TextureUpload whole{.extent = {static_cast<std::uint32_t>(tex.width), static_cast<std::uint32_t>(tex.height)}};
+  upload(tex, staging, std::span<const TextureUpload>(&whole, 1));
+}
+
+void CommandList::upload(auroreengine::texture &tex, const Buffer &staging, std::span<const TextureUpload> regions) {
   if (pass_) throw std::logic_error("rhi::CommandList::upload inside a render pass");
+  if (regions.empty()) return;
   const bool sampled = tex.loaded.load(std::memory_order_acquire);
   const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
   cmd_.pipelineBarrier(sampled ? vk::PipelineStageFlagBits::eFragmentShader : vk::PipelineStageFlagBits::eTopOfPipe,
@@ -1354,11 +1368,16 @@ void CommandList::upload(auroreengine::texture &tex, const Buffer &staging) {
                                               sampled ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
                                               vk::ImageLayout::eTransferDstOptimal, vk::QueueFamilyIgnored,
                                               vk::QueueFamilyIgnored, tex.image, range));
-  cmd_.copyBufferToImage(staging.buffer_, tex.image, vk::ImageLayout::eTransferDstOptimal,
-                         vk::BufferImageCopy(0, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
-                                             vk::Offset3D(0, 0, 0),
-                                             vk::Extent3D(static_cast<std::uint32_t>(tex.width),
-                                                          static_cast<std::uint32_t>(tex.height), 1)));
+  std::vector<vk::BufferImageCopy> copies;
+  copies.reserve(regions.size());
+  for (const auto &r : regions) {
+    const std::uint32_t w = r.extent.width ? r.extent.width : static_cast<std::uint32_t>(tex.width);
+    const std::uint32_t h = r.extent.height ? r.extent.height : static_cast<std::uint32_t>(tex.height);
+    copies.emplace_back(r.buffer_offset, r.row_pixels, 0,
+                        vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, r.mip, r.layer, 1),
+                        vk::Offset3D(r.offset.x, r.offset.y, 0), vk::Extent3D(w, h, 1));
+  }
+  cmd_.copyBufferToImage(staging.buffer_, tex.image, vk::ImageLayout::eTransferDstOptimal, copies);
   cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, nullptr,
                        nullptr,
                        vk::ImageMemoryBarrier(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead,

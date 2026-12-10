@@ -46,8 +46,6 @@ import :utils;
 
 import spdlog;
 import glm;
-import vulkan_hpp;
-import vma;
 
 namespace auroreengine {
 
@@ -128,8 +126,7 @@ export class font_renderer {
 
         font_renderer(std::string  font_name, int font_size,
             rhi::Device& rhiDevice, rhi::Extent2D frameSize)
-            : rhiDevice(&rhiDevice), device(rhi::interop::native_device(rhiDevice)),
-              allocator(rhi::interop::native_allocator(rhiDevice)),
+            : rhiDevice(&rhiDevice),
               fontName(std::move(font_name)), fontSize(font_size) { set_target_extent(frameSize); }
 
         // Optional compact sizing before preload() (e.g. small wordmark atlases or low-RAM profiles).
@@ -182,8 +179,6 @@ export class font_renderer {
         void stage_glyphs(rhi::CommandList& commands)
         {
             if(!shaper || !textureReady.valid()) return;
-            // Partial atlas updates into the loader-owned texture.
-            const vk::CommandBuffer cmd = rhi::interop::native(commands);
             if(textureReady.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
             textureReady.get();
             std::vector<detail::font_shaper::glyph_id> missing;
@@ -191,28 +186,22 @@ export class font_renderer {
             for(const auto key : pendingGlyphs)
                 if(!atlas->glyphs.contains(key)) missing.push_back(key);
             if(missing.empty()) return;
-            const auto atlasBytes = static_cast<vk::DeviceSize>(atlas->width) * atlas->height * 4;
-            const auto atom = allocator.getPhysicalDeviceProperties()->limits.nonCoherentAtomSize;
-            const auto ensure_staging_chunk = [&](vk::DeviceSize required) {
-                if(glyphStagingMap && glyphStagingUsed + required <= glyphStagingSize) return;
-                if(glyphStagingBuf) {
-                    retiredGlyphStaging.push_back({std::move(glyphStagingAlloc), std::move(glyphStagingBuf), std::move(glyphStagingMap)});
-                }
-                const vk::DeviceSize defaultChunk = std::min<vk::DeviceSize>(atlasBytes, 1024ull * 1024ull);
-                glyphStagingSize = std::max(defaultChunk, aligned_size(required, std::max<vk::DeviceSize>(atom, 4096)));
-                vk::BufferCreateInfo info({}, glyphStagingSize, vk::BufferUsageFlagBits::eTransferSrc);
-                vma::AllocationCreateInfo memoryInfo({}, vma::MemoryUsage::eCpuToGpu);
-                auto [buffer, memory] = allocator.createBufferUnique(info, memoryInfo);
-                glyphStagingBuf = std::move(buffer);
-                glyphStagingAlloc = std::move(memory);
-                glyphStagingMap = std::make_unique<vma::MemoryMapping>(allocator, glyphStagingAlloc.get());
+            const auto atlasBytes = static_cast<std::size_t>(atlas->width) * atlas->height * 4;
+            const auto atom = rhiDevice->non_coherent_atom_size();
+            const auto ensure_staging_chunk = [&](std::size_t required) {
+                if(glyphStagingBuf && glyphStagingUsed + required <= glyphStagingSize) return;
+                if(glyphStagingBuf) retiredGlyphStaging.push_back(std::move(glyphStagingBuf));
+                const std::size_t defaultChunk = std::min<std::size_t>(atlasBytes, 1024ull * 1024ull);
+                glyphStagingSize = std::max(defaultChunk, aligned_size(required, std::max<std::size_t>(atom, 4096)));
+                glyphStagingBuf = rhiDevice->create_buffer(glyphStagingSize, rhi::BufferUsage::TransferSrc,
+                    rhi::MemoryHint::CpuToGpuMapped, "Font Glyph Staging");
                 glyphStagingUsed = 0;
             };
-            struct Pending { detail::font_shaper::glyph_id key; HBGlyph glyph; std::vector<uint8_t> pixels; vk::DeviceSize offset; };
+            struct Pending { detail::font_shaper::glyph_id key; HBGlyph glyph; std::vector<uint8_t> pixels; std::size_t offset; };
             std::vector<Pending> pending;
             pending.reserve(missing.size());
             const auto oldX = atlas->packX, oldY = atlas->packY, oldShelf = atlas->packShelfH;
-            vk::DeviceSize totalPixelsBytes = 0;
+            std::size_t totalPixelsBytes = 0;
             try {
                 for(auto key : missing) {
                     auto raster = rasterize_glyph(*atlas, shaper->face(detail::font_shaper::face_index(key)),
@@ -225,10 +214,10 @@ export class font_renderer {
                 throw;
             }
             if(totalPixelsBytes > 0) {
-                ensure_staging_chunk(totalPixelsBytes + std::max<vk::DeviceSize>(atom, 64));
+                ensure_staging_chunk(totalPixelsBytes + std::max<std::size_t>(atom, 64));
                 detail::font_staging_batch batch(glyphStagingUsed, glyphStagingSize, atom);
-                auto* base = static_cast<uint8_t*>(glyphStagingMap->get());
-                std::vector<vk::BufferImageCopy> copies;
+                auto* base = static_cast<uint8_t*>(glyphStagingBuf.mapped());
+                std::vector<rhi::TextureUpload> copies;
                 copies.reserve(pending.size());
                 for(auto& entry : pending) {
                     if(!entry.pixels.empty()) {
@@ -236,27 +225,17 @@ export class font_renderer {
                         std::memcpy(base + entry.offset, entry.pixels.data(), entry.pixels.size());
                     }
                     if(entry.glyph.bitmapSize.x && entry.glyph.bitmapSize.y) {
-                        copies.emplace_back(entry.offset, 0, 0,
-                            vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
-                            vk::Offset3D(entry.glyph.atlasPos.x, entry.glyph.atlasPos.y, 0),
-                            vk::Extent3D(entry.glyph.bitmapSize.x, entry.glyph.bitmapSize.y, 1));
+                        copies.push_back({
+                            .buffer_offset = entry.offset,
+                            .offset = {entry.glyph.atlasPos.x, entry.glyph.atlasPos.y},
+                            .extent = {static_cast<std::uint32_t>(entry.glyph.bitmapSize.x),
+                                       static_cast<std::uint32_t>(entry.glyph.bitmapSize.y)},
+                        });
                     }
                 }
                 if(!copies.empty()) {
-                    allocator.flushAllocation(glyphStagingAlloc.get(), batch.flush_begin(), batch.reserved_end() - batch.flush_begin());
-                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer,
-                        {}, {}, {}, vk::ImageMemoryBarrier(
-                            vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferWrite,
-                            vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
-                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
-                            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
-                    cmd.copyBufferToImage(glyphStagingBuf.get(), fontTexture->image, vk::ImageLayout::eTransferDstOptimal, copies);
-                    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
-                        {}, {}, {}, vk::ImageMemoryBarrier(
-                            vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead,
-                            vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, fontTexture->image,
-                            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+                    glyphStagingBuf.flush(batch.flush_begin(), batch.reserved_end() - batch.flush_begin());
+                    commands.upload(*fontTexture, glyphStagingBuf, copies);
                 }
                 glyphStagingUsed = batch.reserved_end();
             }
@@ -322,10 +301,9 @@ export class font_renderer {
             atlas = std::make_shared<GlyphAtlas>();
             atlas->width = width; atlas->height = height;
             retiredGlyphStaging.clear();
-            glyphStagingMap.reset(); glyphStagingAlloc.reset(); glyphStagingBuf.reset();
+            glyphStagingBuf.reset();
             glyphStagingSize = glyphStagingUsed = 0;
-            fontTexture = std::make_unique<texture>(device, allocator, width, height,
-                vk::ImageUsageFlagBits::eSampled, vk::Format::eR8G8B8A8Unorm);
+            fontTexture = std::make_unique<texture>(loader->make_texture(width, height, texture_encoding::linear));
             // Separate FT/HB objects on the loader thread. The callback owns all its
             // CPU state and never touches a renderer that might be being destroyed.
             auto uploadShaper = std::make_shared<detail::font_shaper>(fontName, fontSize, fallbackFonts);
@@ -456,8 +434,7 @@ export class font_renderer {
             };
 
             // Use UNORM to avoid sRGB gamma interaction on grayscale glyphs
-            fontTexture = std::make_unique<texture>(device, allocator, width, height,
-                vk::ImageUsageFlagBits::eSampled, vk::Format::eR8G8B8A8Unorm);
+            fontTexture = std::make_unique<texture>(loader->make_texture(width, height, texture_encoding::linear));
             textureReady = loader->loadTexture(fontTexture.get(),
                 [
                     this, columns, rows, maxWidth, maxHeight, startChar, endChar, baseline, width,
@@ -625,7 +602,7 @@ export class font_renderer {
 
 
     private:
-        static vk::DeviceSize aligned_size(vk::DeviceSize size, vk::DeviceSize alignment) {
+        static std::size_t aligned_size(std::size_t size, std::size_t alignment) {
             if(alignment <= 1) {
                 return size;
             }
@@ -693,9 +670,6 @@ export class font_renderer {
         }
 #endif
         rhi::Device* rhiDevice;
-        // Loader textures and atlas staging are still Vulkan objects.
-        vk::Device device;
-        vma::Allocator allocator;
         std::string fontName;
         std::vector<std::string> preloadTexts;
         std::vector<std::string> fallbackFonts;
@@ -750,17 +724,9 @@ export class font_renderer {
         std::unique_ptr<detail::font_shaper> shaper;
         std::shared_ptr<GlyphAtlas> atlas;
         std::unordered_set<detail::font_shaper::glyph_id> pendingGlyphs;
-        struct GlyphStagingChunk {
-            // Destruction order: unmap, destroy buffer, then free allocation.
-            vma::UniqueAllocation alloc;
-            vma::UniqueBuffer buffer;
-            std::unique_ptr<vma::MemoryMapping> map;
-        };
-        std::vector<GlyphStagingChunk> retiredGlyphStaging;
-        vma::UniqueAllocation glyphStagingAlloc;
-        vma::UniqueBuffer glyphStagingBuf;
-        std::unique_ptr<vma::MemoryMapping> glyphStagingMap;
-        vk::DeviceSize glyphStagingSize{}, glyphStagingUsed{};
+        std::vector<rhi::Buffer> retiredGlyphStaging;
+        rhi::Buffer glyphStagingBuf;
+        std::size_t glyphStagingSize{}, glyphStagingUsed{};
 #endif
 
         int atlasWidthOverride{};
