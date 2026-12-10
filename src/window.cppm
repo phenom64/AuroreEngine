@@ -59,9 +59,13 @@ module;
 #undef SDL_WINDOW_VULKAN
 #endif
 #include <SDL2/SDL_video.h>
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 #include <SDL2/SDL_vulkan.h>
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_hpp_macros.hpp>
+#else
+#include "rhi/gles_loader.hpp"
+#endif
 
 export module auroreengine:window;
 
@@ -72,8 +76,11 @@ import :input;
 import :utils;
 
 import sdl2;
+import spdlog;
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
 import vma;
+#endif
 
 namespace auroreengine {
 
@@ -81,6 +88,7 @@ namespace { std::atomic<std::uint64_t> validation_error_count{0}; }
 // Validation-layer errors reported since start (0 when validation is off).
 export std::uint64_t vulkan_validation_errors() noexcept { return validation_error_count.load(); }
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 static vk::Bool32 debugCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
     VkDebugUtilsMessageTypeFlagsEXT messageType,
@@ -131,6 +139,7 @@ struct SwapChainSupportDetails {
     std::vector<vk::SurfaceFormatKHR> formats;
     std::vector<vk::PresentModeKHR> presentModes;
 };
+#endif
 
 export struct window_config {
     std::string title;
@@ -238,6 +247,7 @@ export struct graphics_probe {
     std::vector<graphics_device_info> devices;
 };
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 namespace detail {
 inline std::string vk_version_string(std::uint32_t v) {
     return std::to_string(vk::apiVersionMajor(v)) + "." + std::to_string(vk::apiVersionMinor(v)) + "." + std::to_string(vk::apiVersionPatch(v));
@@ -775,7 +785,7 @@ export class window
                                 spdlog::debug("Saved headless output to {}", path.string());
                             }
                             if(config.headless_terminal) {
-                                terminal_output(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, swapchainExtent, std::cout);
+                                terminal_output(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes}, swapchainExtent.width, swapchainExtent.height, std::cout);
                                 std::cout << std::flush;
                             }
                             if(config.workaround_no_swapchain) {
@@ -1980,5 +1990,620 @@ export class window
             }
         }
 };
+#else // AUROREENGINE_BACKEND_GLES32
+
+namespace detail {
+inline graphics_device_info describe_gles_device() {
+    const auto& c = gles::caps();
+    graphics_device_info info;
+    info.name = c.renderer.empty() ? "OpenGL ES 3.2 Device" : c.renderer;
+    info.backend = "OpenGL ES 3.2";
+    info.api_version = "3.2";
+    info.driver_version = c.version;
+    info.discrete = false;
+    for(int s = 1; s <= c.max_samples && s <= 8; s <<= 1)
+        info.sample_counts.push_back(s);
+    if(info.sample_counts.empty()) info.sample_counts.push_back(1);
+    return info;
+}
+} // namespace detail
+
+export class window
+{
+    public:
+        window(window_config config) : config(std::move(config)) {}
+        window(window_config&& config) : config(std::move(config)) {}
+        ~window() {
+            spdlog::debug("Destroying GLES32 window");
+            std::scoped_lock lock(renderLock);
+            if(loader) loader->waitIdle();
+            current_renderer.reset();
+            loader.reset();
+            drain_retired_resources(true);
+            rhiDevice.reset();
+            offscreenSink = {};
+            if(glContext) {
+                sdl::gl::DeleteContext(glContext);
+                glContext = nullptr;
+            }
+            headlessEgl.destroy();
+            if(audioInitialized) {
+                sdl::mix::CloseAudio();
+                sdl::mix::Quit();
+                audioInitialized = false;
+            }
+        }
+
+        void init() {
+            if(const char* c = std::getenv("AUROREENGINE_HEADLESS")) {
+                std::string_view sv{c};
+                if(sv == "1") config.headless = true;
+                else if(sv == "0") config.headless = false;
+            }
+            if(config.headless) {
+                sdl::SetHint("SDL_NO_SIGNAL_HANDLERS", "1");
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_TERMINAL")) {
+                    if(std::string_view{c} == "1") {
+                        config.headless_terminal = true;
+                        config.headless_output_dir.clear();
+                    }
+                }
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_OUTPUT_DIR")) config.headless_output_dir = c;
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_OUTPUT_PATTERN")) config.headless_output_format = c;
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_OUTPUT_QUALITY")) config.headless_output_quality = std::stoi(c);
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_WIDTH")) config.width = static_cast<unsigned int>(std::stoi(c));
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_HEIGHT")) config.height = static_cast<unsigned int>(std::stoi(c));
+                if(const char* c = std::getenv("AUROREENGINE_HEADLESS_FRAMES")) config.headless_frames = std::stoi(c);
+                if(!config.headless_output_dir.empty() && !std::filesystem::exists(config.headless_output_dir))
+                    std::filesystem::create_directories(config.headless_output_dir);
+            }
+            if(const char* c = std::getenv("AUROREENGINE_NO_SWAPCHAIN"))
+                config.workaround_no_swapchain = (std::string_view{c} == "1");
+            if(const char* c = std::getenv("AUROREENGINE_PROFILE_FRAMES")) {
+                std::string_view sv{c};
+                config.profileFrames = sv == "1" || sv == "true" || sv == "TRUE";
+            }
+            if(const char* c = std::getenv("AUROREENGINE_PROFILE_FRAME_INTERVAL"))
+                config.profileFrameInterval = std::max<uint64_t>(1, std::stoull(c));
+
+            sdl::SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", config.headless ? "0" : "1");
+            static sdl::initializer sdl_init;
+            if(!config.headless) {
+                initWindow();
+                initAudio();
+                initInput();
+            } else {
+                if(const auto* audio = std::getenv("AUROREENGINE_HEADLESS_AUDIO"); audio && std::string_view(audio) == "1")
+                    initAudio();
+            }
+            initGles();
+        }
+
+        rhi::Device& rhi() {
+            if(!rhiDevice) throw std::logic_error("window::rhi() before graphics initialization");
+            return *rhiDevice;
+        }
+
+        void waitIdle() {
+            if(loader) loader->waitIdle();
+            if(gles::gl().Finish) gles::gl().Finish();
+            drain_retired_resources(true);
+        }
+
+        void retire_after_flight(std::shared_ptr<void> resource) {
+            if(!resource) return;
+            std::scoped_lock guard(retiredLock);
+            retiredResources.push_back({totalFrameNumber + 2u, std::move(resource)});
+        }
+        template<class T>
+        void retire_after_flight(std::unique_ptr<T> resource) {
+            if(!resource) return;
+            retire_after_flight(std::shared_ptr<void>(std::move(resource)));
+        }
+
+        void drain_retired_resources(bool force = false) {
+            std::vector<std::shared_ptr<void>> toRelease;
+            {
+                std::scoped_lock guard(retiredLock);
+                if(retiredResources.empty()) return;
+                if(force) {
+                    toRelease.reserve(retiredResources.size());
+                    for(auto& item : retiredResources) toRelease.push_back(std::move(item.holder));
+                    retiredResources.clear();
+                } else {
+                    auto it = std::remove_if(retiredResources.begin(), retiredResources.end(), [&](RetiredResource& item) {
+                        if(totalFrameNumber >= item.retireFrame) {
+                            toRelease.push_back(std::move(item.holder));
+                            return true;
+                        }
+                        return false;
+                    });
+                    retiredResources.erase(it, retiredResources.end());
+                }
+            }
+        }
+
+        [[nodiscard]] bool offscreen_presentation_active() const noexcept { return offscreenPresentation; }
+        [[nodiscard]] rhi::PixelFormat present_format() const noexcept { return rhi::PixelFormat::RGBA8Srgb; }
+        [[nodiscard]] rhi::Extent2D present_extent() const noexcept { return swapchainExtent; }
+        [[nodiscard]] graphics_device_info graphics_device() const { return detail::describe_gles_device(); }
+
+        static graphics_probe probe_graphics_devices() {
+            graphics_probe probe;
+            probe.loader_version = "OpenGL ES 3.2";
+            if(gles::gl().GetString) {
+                probe.devices.push_back(detail::describe_gles_device());
+                return probe;
+            }
+            gles::HeadlessEglContext ctx;
+            if(ctx.create() && gles::load(&gles::HeadlessEglContext::get_proc_address)) {
+                probe.devices.push_back(detail::describe_gles_device());
+                return probe;
+            }
+            throw std::runtime_error("OpenGL ES 3.2 probe could not create a headless EGL context");
+        }
+
+        [[nodiscard]] bool supports_sample_count(rhi::SampleCount samples) const {
+            return static_cast<int>(samples) <= gles::caps().max_samples;
+        }
+
+        rhi::PresentTarget make_present_target(rhi::PresentTargetDesc desc, rhi::PresentTarget* reuse = nullptr) {
+            return rhiDevice->create_present_target(swapchainExtent, std::move(desc), reuse);
+        }
+
+        void begin_offscreen_presentation(rhi::Extent2D extent, std::function<void(const OffscreenFrame&)> sink) {
+            if(!sink) throw std::invalid_argument("Offscreen presentation requires a frame sink callback");
+            if(extent.width == 0 || extent.height == 0)
+                throw std::invalid_argument("Offscreen presentation extent must be non-zero");
+            std::scoped_lock lock(renderLock);
+            waitIdle();
+            if(!offscreenPresentation) savedNormalExtent = swapchainExtent;
+            swapchainExtent = extent;
+            offscreenPresentation = true;
+            offscreenSink = std::move(sink);
+            if(current_renderer) current_renderer->prepare_frames(swapchainImageCount);
+        }
+
+        void end_offscreen_presentation() {
+            if(!offscreenPresentation) return;
+            std::scoped_lock lock(renderLock);
+            waitIdle();
+            offscreenPresentation = false;
+            offscreenSink = {};
+            swapchainExtent = savedNormalExtent;
+            if(current_renderer) current_renderer->prepare_frames(swapchainImageCount);
+        }
+
+        void recreateSwapchain(bool recreate = true) {
+            std::scoped_lock lock(renderLock);
+            if(offscreenPresentation || config.headless || config.workaround_no_swapchain) return;
+            if(win) {
+                int dw = 0, dh = 0;
+                sdl::gl::GetDrawableSize(win.get(), &dw, &dh);
+                if(dw <= 0 || dh <= 0) SDL_GetWindowSize(win.get(), &dw, &dh);
+                if(dw <= 0 || dh <= 0) { swapchainDirty = true; return; }
+                window_width = static_cast<uint32_t>(dw);
+                window_height = static_cast<uint32_t>(dh);
+                swapchainExtent = {window_width, window_height};
+                applySwapInterval();
+            }
+            swapchainDirty = false;
+            if(recreate && current_renderer) current_renderer->prepare_frames(swapchainImageCount);
+        }
+
+        void set_phase(phase* renderer, input::keyboard_handler* keyboard_handler = nullptr, input::controller_handler* controller_handler = nullptr) {
+            current_renderer.reset(renderer);
+            this->keyboard_handler = keyboard_handler;
+            this->controller_handler = controller_handler;
+            if(controller_handler) {
+                for(auto& [id, controller] : controllers) controller_handler->add_controller(controller.get());
+            }
+            current_renderer->preload();
+            current_renderer->prepare_frames(swapchainImageCount);
+            current_renderer->waitLoad();
+            loader->waitIdle();
+            current_renderer->init();
+        }
+
+        void loop() {
+            startTime = std::chrono::steady_clock::now();
+            lastFrame = startTime;
+            lastFPS = startTime;
+            framesInSecond = 0;
+
+            for(;;) {
+                if(config.headless) {
+                    if(config.headless_frames > 0 && static_cast<int>(totalFrameNumber) >= config.headless_frames) {
+                        spdlog::info("Finished rendering {} frames", totalFrameNumber);
+                        return;
+                    }
+                    bool quit = false;
+                    if(config.headless_terminal) handle_headless_terminal(quit);
+                    else handle_headless_commands(quit);
+                    handle_sdl_events(quit);
+                    if(quit) return;
+                    if(current_renderer) current_renderer->after_events();
+                } else {
+                    bool quit = false;
+                    handle_sdl_events(quit);
+                    if(quit) return;
+                    if(current_renderer) current_renderer->after_events();
+                    if(!offscreenPresentation && !config.workaround_no_swapchain && win &&
+                       (SDL_GetWindowFlags(win.get()) & SDL_WINDOW_MINIMIZED)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        continue;
+                    }
+                    auto now = std::chrono::steady_clock::now();
+                    const int effectiveLimit = offscreenPresentation
+                        ? (config.fpsLimit > 0 ? std::min(config.fpsLimit, 60) : 60)
+                        : config.fpsLimit;
+                    if(effectiveLimit > 0) {
+                        const auto frame_time = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(1.0 / effectiveLimit));
+                        const auto due = detail::next_frame_due(lastFrame + frame_time, now, frame_time);
+                        if(now < due) {
+                            detail::sleep_until_precise(due);
+                            now = std::chrono::steady_clock::now();
+                        }
+                        lastFrame = due;
+                    } else {
+                        lastFrame = now;
+                    }
+                }
+
+                std::scoped_lock lock(renderLock);
+                drain_retired_resources(false);
+                rhiDevice->begin_frame(0);
+                if(swapchainDirty && !offscreenPresentation && !config.headless && !config.workaround_no_swapchain) {
+                    recreateSwapchain();
+                    continue;
+                }
+                if(!current_renderer) throw std::runtime_error("No renderer set!");
+
+                auto cmd = rhiDevice->begin_commands();
+                current_renderer->render_frame(cmd, 0);
+
+                if(auto* present = cmd.last_present()) {
+                    const auto w = swapchainExtent.width;
+                    const auto h = swapchainExtent.height;
+                    auto& g = gles::gl();
+                    if(offscreenPresentation || config.headless || config.workaround_no_swapchain) {
+                        const std::size_t readbackBytes = static_cast<std::size_t>(w) * h * 4;
+                        if(offscreenPixels.size() < readbackBytes) offscreenPixels.resize(readbackBytes);
+                        g.BindFramebuffer(gles::kReadFramebuffer, present->resolved_fbo());
+                        g.ReadBuffer(gles::kColorAttachment0);
+                        g.PixelStorei(gles::kPackAlignment, 1);
+                        g.PixelStorei(gles::kPackRowLength, 0);
+                        g.ReadPixels(0, 0, static_cast<gles::GLsizei>(w), static_cast<gles::GLsizei>(h),
+                                     gles::kRgba, gles::kUnsignedByte, offscreenPixels.data());
+                        g.BindFramebuffer(gles::kReadFramebuffer, 0);
+
+                        if(offscreenPresentation) {
+                            // Desktop consumers expect BGRA8Srgb byte order.
+                            for(std::size_t i = 0; i < readbackBytes; i += 4)
+                                std::swap(offscreenPixels[i], offscreenPixels[i + 2]);
+                            offscreenSink(OffscreenFrame{std::span<const std::uint8_t>{offscreenPixels.data(), readbackBytes},
+                                w, h, w * 4, rhi::PixelFormat::BGRA8Srgb});
+                        } else if(!config.headless_output_dir.empty() || config.headless_terminal || config.workaround_no_swapchain) {
+                            sdl::unique_surface surface{sdl::CreateRGBSurfaceWithFormatFrom(offscreenPixels.data(),
+                                static_cast<int>(w), static_cast<int>(h), 32, static_cast<int>(w * 4),
+                                sdl::PixelFormatEnumVales::RGBA32)};
+                            if(!config.headless_output_dir.empty()) {
+                                std::filesystem::path path = config.headless_output_dir /
+                                    std::vformat(config.headless_output_format, std::make_format_args(totalFrameNumber));
+                                std::string ext = path.extension().string();
+                                if(ext == ".png") {
+                                    auto temporary = path;
+                                    temporary += ".part";
+                                    if(sdl::image::SavePNG(surface.get(), temporary.string().c_str()) == 0)
+                                        std::filesystem::rename(temporary, path);
+                                    else spdlog::error("Failed to save headless PNG {}", path.string());
+                                } else if(ext == ".jpg" || ext == ".jpeg") {
+                                    sdl::image::SaveJPG(surface.get(), path.string().c_str(), config.headless_output_quality);
+                                } else if(ext == ".bmp") {
+                                    for(std::size_t i = 0; i < readbackBytes; i += 4)
+                                        std::swap(offscreenPixels[i], offscreenPixels[i + 2]);
+                                    save_bmp(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes},
+                                             static_cast<int>(w), static_cast<int>(h), path);
+                                }
+                            }
+                            if(config.headless_terminal) {
+                                terminal_output(std::span<const char>{reinterpret_cast<const char*>(offscreenPixels.data()), readbackBytes},
+                                                w, h, std::cout);
+                                std::cout << std::flush;
+                            }
+                            if(config.workaround_no_swapchain && win) {
+                                auto window_surface = sdl::GetWindowSurface(win.get());
+                                sdl::BlitSurface(surface.get(), nullptr, window_surface, nullptr);
+                                sdl::UpdateWindowSurface(win.get());
+                            }
+                        }
+                    } else {
+                        // Flip top-down FBO into GLES's bottom-up default framebuffer 0.
+                        g.Disable(gles::kScissorTest);
+                        g.BindFramebuffer(gles::kReadFramebuffer, present->resolved_fbo());
+                        g.BindFramebuffer(gles::kDrawFramebuffer, 0);
+                        g.BlitFramebuffer(0, static_cast<gles::GLint>(h), static_cast<gles::GLint>(w), 0,
+                                          0, 0, static_cast<gles::GLint>(w), static_cast<gles::GLint>(h),
+                                          gles::kColorBufferBit, gles::kNearest);
+                        g.BindFramebuffer(gles::kFramebuffer, 0);
+                        sdl::gl::SwapWindow(win.get());
+                    }
+                }
+
+                totalFrameNumber++;
+                framesInSecond++;
+                auto t = std::chrono::steady_clock::now();
+                using namespace std::chrono_literals;
+                if((t - lastFPS) > (1000ms / fpsSampleRate)) {
+                    currentFPS = framesInSecond / std::chrono::duration<double>(t - lastFPS).count();
+                    lastFPS = t;
+                    framesInSecond = 0;
+                    if(fpsCount % fpsSampleRate == 0) {
+                        spdlog::debug("{} FPS", currentFPS);
+                        fpsCount = 0;
+                    }
+                    fpsCount++;
+                }
+            }
+        }
+
+        int queryRefreshRate() const {
+            if(config.headless || config.workaround_no_swapchain || !win) return 0;
+            SDL_DisplayMode mode{};
+            const int display = SDL_GetWindowDisplayIndex(win.get());
+            if(display < 0 || SDL_GetCurrentDisplayMode(display, &mode) != 0) return 0;
+            return mode.refresh_rate;
+        }
+
+        window_config config;
+        std::unique_ptr<resource_loader> loader;
+        std::unique_ptr<phase> current_renderer;
+        input::keyboard_handler* keyboard_handler = nullptr;
+        input::controller_handler* controller_handler = nullptr;
+
+        sdl::unique_window win;
+        uint32_t window_width{}, window_height{};
+        rhi::Extent2D swapchainExtent{};
+        uint32_t swapchainImageCount{1};
+        std::unique_ptr<rhi::Device> rhiDevice;
+
+        std::chrono::steady_clock::time_point startTime;
+        std::chrono::steady_clock::time_point lastFrame;
+        uint64_t totalFrameNumber{};
+        static constexpr int fpsSampleRate = 5;
+        uint64_t framesInSecond{};
+        std::chrono::steady_clock::time_point lastFPS;
+        int fpsCount{};
+        int displayRefreshHz = -1;
+        double currentFPS{};
+        int refreshRate{};
+        bool swapchainDirty = false;
+        bool audioInitialized = false;
+        std::recursive_mutex renderLock{};
+
+        struct sdl_controller_closer {
+            void operator()(sdl::GameController* ptr) const { sdl::GameControllerClose(ptr); }
+        };
+        std::map<sdl::JoystickID, std::unique_ptr<sdl::GameController, sdl_controller_closer>> controllers;
+
+    private:
+        struct RetiredResource {
+            uint64_t retireFrame{};
+            std::shared_ptr<void> holder;
+        };
+        std::mutex retiredLock{};
+        std::vector<RetiredResource> retiredResources;
+
+        sdl::gl::Context glContext{nullptr};
+        gles::HeadlessEglContext headlessEgl{};
+        bool offscreenPresentation = false;
+        rhi::Extent2D savedNormalExtent{};
+        std::function<void(const OffscreenFrame&)> offscreenSink;
+        std::vector<std::uint8_t> offscreenPixels;
+
+        void applySwapInterval() {
+            if(!glContext) return;
+            if(config.preferredPresentMode == rhi::PresentMode::Immediate ||
+               config.preferredPresentMode == rhi::PresentMode::Mailbox) {
+                sdl::gl::SetSwapInterval(0);
+            } else if(config.preferredPresentMode == rhi::PresentMode::FifoRelaxed) {
+                if(sdl::gl::SetSwapInterval(-1) != 0) sdl::gl::SetSwapInterval(1);
+            } else {
+                sdl::gl::SetSwapInterval(1);
+            }
+        }
+
+        void initWindow() {
+            sdl::Rect rect;
+            if(sdl::GetDisplayBounds(config.display_index, &rect) != 0) {
+                rect = sdl::Rect{
+                    static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(config.display_index)),
+                    static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(config.display_index)),
+                    config.width == static_cast<unsigned int>(-1) ? 1280 : static_cast<int>(config.width),
+                    config.height == static_cast<unsigned int>(-1) ? 800 : static_cast<int>(config.height),
+                };
+            }
+            if(config.x == static_cast<unsigned int>(-1)) config.x = rect.x; else rect.x = config.x;
+            if(config.y == static_cast<unsigned int>(-1)) config.y = rect.y; else rect.y = config.y;
+            if(config.width == static_cast<unsigned int>(-1)) config.width = rect.w; else rect.w = config.width;
+            if(config.height == static_cast<unsigned int>(-1)) config.height = rect.h; else rect.h = config.height;
+
+            for(const auto& [key, value] : config.sdl_hints) sdl::SetHint(key.c_str(), value.c_str());
+
+            sdl::gl::SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            sdl::gl::SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            sdl::gl::SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+            sdl::gl::SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+            sdl::gl::SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+            sdl::gl::SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+
+            win = sdl::unique_window(sdl::CreateWindow(config.title.c_str(), rect.x, rect.y, rect.w, rect.h,
+                SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | (config.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)));
+            if(!win) throw std::runtime_error(std::string("SDL_CreateWindow(GLES32) failed: ") + sdl::GetError());
+            window_width = static_cast<uint32_t>(rect.w);
+            window_height = static_cast<uint32_t>(rect.h);
+            sdl::DisplayMode mode{};
+            if(sdl::GetWindowDisplayMode(win.get(), &mode) == 0) refreshRate = mode.refresh_rate;
+        }
+
+        void initInput() {
+            sdl::GameControllerEventState(sdl::enable);
+            const int numJoysticks = sdl::NumJoysticks();
+            for(int i = 0; i < numJoysticks; ++i) {
+                if(sdl::IsGameController(i)) {
+                    if(auto* controller = sdl::GameControllerOpen(i)) {
+                        sdl::JoystickID id = sdl::JoystickInstanceID(sdl::GameControllerGetJoystick(controller));
+                        controllers[id] = std::unique_ptr<sdl::GameController, sdl_controller_closer>(controller);
+                    }
+                }
+            }
+        }
+
+        void initAudio() {
+            if(sdl::mix::OpenAudio(sdl::mix::default_frequency, sdl::mix::default_format, sdl::mix::default_channels, 2048) < 0) {
+                spdlog::error("Failed to open audio: {}", sdl::mix::GetError());
+                return;
+            }
+            audioInitialized = true;
+        }
+
+        void initGles() {
+            if(config.headless) {
+                if(headlessEgl.create()) {
+                    if(!gles::load(&gles::HeadlessEglContext::get_proc_address))
+                        throw std::runtime_error("Failed to load OpenGL ES 3.2 symbols from headless EGL");
+                } else {
+                    sdl::gl::SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+                    sdl::gl::SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+                    sdl::gl::SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+                    win = sdl::unique_window(sdl::CreateWindow("AuroreEngine Headless", 0, 0, 16, 16,
+                        SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL));
+                    if(!win) throw std::runtime_error(std::string("Headless GLES32 window failed: ") + sdl::GetError());
+                    glContext = sdl::gl::CreateContext(win.get());
+                    if(!glContext) throw std::runtime_error(std::string("SDL_GL_CreateContext failed: ") + sdl::GetError());
+                    if(!gles::load(&SDL_GL_GetProcAddress))
+                        throw std::runtime_error("Failed to load OpenGL ES 3.2 entry points");
+                }
+                const uint32_t w = config.width == static_cast<unsigned int>(-1) ? 1280u : config.width;
+                const uint32_t h = config.height == static_cast<unsigned int>(-1) ? 720u : config.height;
+                swapchainExtent = {w, h};
+                window_width = w;
+                window_height = h;
+            } else {
+                glContext = sdl::gl::CreateContext(win.get());
+                if(!glContext) throw std::runtime_error(std::string("SDL_GL_CreateContext(GLES 3.2) failed: ") + sdl::GetError());
+                sdl::gl::MakeCurrent(win.get(), glContext);
+                if(!gles::load(&SDL_GL_GetProcAddress))
+                    throw std::runtime_error("Failed to load OpenGL ES 3.2 entry points");
+                applySwapInterval();
+                int dw = 0, dh = 0;
+                sdl::gl::GetDrawableSize(win.get(), &dw, &dh);
+                swapchainExtent = {static_cast<uint32_t>(std::max(1, dw)), static_cast<uint32_t>(std::max(1, dh))};
+                window_width = swapchainExtent.width;
+                window_height = swapchainExtent.height;
+            }
+
+            const auto& c = gles::caps();
+            spdlog::info("Initialized GLES 3.2: {} / {} ({}) [msaa_rtt={} tex_view={} f16_cb={} max_samples={}]",
+                c.vendor, c.renderer, c.version,
+                c.multisampled_render_to_texture, c.texture_view, c.color_buffer_float, c.max_samples);
+
+            if(static_cast<int>(config.sampleCount) > c.max_samples) {
+                config.sampleCount = rhi::sample_count_from_int(c.max_samples);
+                spdlog::warn("Clamping MSAA sample count to {}", static_cast<int>(config.sampleCount));
+            }
+
+            loader = std::make_unique<resource_loader>(static_cast<std::uint32_t>(c.max_texture_size));
+            {
+                auto edge = config.max_texture_dimension;
+                if(const char* value = std::getenv("AUROREENGINE_MAX_TEXTURE_DIMENSION"); value && *value)
+                    edge = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+                if(edge) {
+                    loader->set_max_texture_dimension(edge);
+                    spdlog::info("Image textures are capped at {} px on their longer edge", edge);
+                }
+            }
+            rhiDevice = std::make_unique<rhi::Device>();
+        }
+
+        void handle_sdl_events(bool& should_exit) {
+            sdl::Event event;
+            while(sdl::PollEvent(&event)) {
+                switch(event.type) {
+                    case sdl::EventType::SDL_QUIT:
+                        should_exit = true;
+                        return;
+                    case sdl::EventType::SDL_KEYDOWN:
+                        if(keyboard_handler) keyboard_handler->key_down(event.key.keysym);
+                        break;
+                    case sdl::EventType::SDL_KEYUP:
+                        if(keyboard_handler) keyboard_handler->key_up(event.key.keysym);
+                        break;
+                    case sdl::EventType::SDL_WINDOWEVENT:
+                        if(event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || event.window.event == SDL_WINDOWEVENT_RESIZED) {
+                            window_width = static_cast<uint32_t>(std::max(1, event.window.data1));
+                            window_height = static_cast<uint32_t>(std::max(1, event.window.data2));
+                            swapchainDirty = true;
+                        }
+                        break;
+                    case sdl::EventType::SDL_CONTROLLERBUTTONDOWN:
+                        if(controller_handler)
+                            controller_handler->button_down(controllers[event.cbutton.which].get(),
+                                static_cast<sdl::GameControllerButton>(event.cbutton.button));
+                        break;
+                    case sdl::EventType::SDL_CONTROLLERBUTTONUP:
+                        if(controller_handler)
+                            controller_handler->button_up(controllers[event.cbutton.which].get(),
+                                static_cast<sdl::GameControllerButton>(event.cbutton.button));
+                        break;
+                    case sdl::EventType::SDL_CONTROLLERAXISMOTION:
+                        if(controller_handler)
+                            controller_handler->axis_motion(controllers[event.caxis.which].get(),
+                                static_cast<sdl::GameControllerAxis>(event.caxis.axis), event.caxis.value);
+                        break;
+                    case sdl::EventType::SDL_CONTROLLERDEVICEADDED:
+                        if(sdl::IsGameController(event.cdevice.which)) {
+                            if(auto* controller = sdl::GameControllerOpen(event.cdevice.which)) {
+                                sdl::JoystickID id = sdl::JoystickInstanceID(sdl::GameControllerGetJoystick(controller));
+                                controllers[id] = std::unique_ptr<sdl::GameController, sdl_controller_closer>(controller);
+                                if(controller_handler) controller_handler->add_controller(controller);
+                            }
+                        }
+                        break;
+                    case sdl::EventType::SDL_CONTROLLERDEVICEREMOVED:
+                        if(controller_handler) controller_handler->remove_controller(controllers[event.cdevice.which].get());
+                        controllers.erase(event.cdevice.which);
+                        break;
+                }
+            }
+        }
+
+        void handle_headless_commands(bool& should_exit) {
+            while(input_available(STDIN_FILENO) && !std::cin.eof()) {
+                std::string line;
+                std::getline(std::cin, line);
+                std::istringstream iss(line);
+                std::string cmd;
+                iss >> cmd;
+                if(cmd == "quit" || cmd == "exit") { should_exit = true; return; }
+                if(cmd == "keyboard") {
+                    std::string subcmd;
+                    iss >> subcmd;
+                    sdl::Keysym keysym{};
+                    std::underlying_type_t<decltype(keysym.scancode)> scancode{};
+                    iss >> scancode >> keysym.sym >> keysym.mod;
+                    keysym.scancode = static_cast<decltype(keysym.scancode)>(scancode);
+                    if(subcmd == "down" && keyboard_handler) keyboard_handler->key_down(keysym);
+                    else if(subcmd == "up" && keyboard_handler) keyboard_handler->key_up(keysym);
+                }
+            }
+        }
+
+        void handle_headless_terminal(bool& should_exit) {
+            (void)should_exit;
+        }
+};
+#endif // AUROREENGINE_BACKEND_GLES32
 
 }

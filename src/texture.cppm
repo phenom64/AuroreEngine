@@ -8,15 +8,24 @@ module;
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
+#if defined(AUROREENGINE_BACKEND_GLES32)
+#include "rhi/gles_loader.hpp"
+#endif
 
 export module auroreengine:texture;
 
 import :debug;
+import :rhi.types;
 import :utils;
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
 import vma;
+#endif
 
 import spdlog;
 
@@ -24,6 +33,7 @@ namespace auroreengine {
 
 export enum class texture_encoding { srgb, linear };
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 export struct texture
 {
     texture(vk::Device device, vma::Allocator allocator, int width, int height,
@@ -142,5 +152,110 @@ export struct texture
     std::shared_ptr<std::atomic<loading_state>> state = std::make_shared<std::atomic<loading_state>>(loading_state::none);
     friend class resource_loader;
 };
+#else
+export struct texture
+{
+    explicit texture(texture_encoding encoding = texture_encoding::srgb)
+        : encoding(encoding) {}
+
+    texture(int width, int height, texture_encoding encoding = texture_encoding::srgb)
+        : width(width), height(height), encoding(encoding) {}
+
+    texture(const texture&) = delete;
+    texture& operator=(const texture&) = delete;
+    texture(texture&& other) noexcept
+        : width(std::exchange(other.width, 0)),
+          height(std::exchange(other.height, 0)),
+          encoding(other.encoding),
+          gl_tex(std::exchange(other.gl_tex, 0u)),
+          debug_name(std::move(other.debug_name)),
+          loaded(other.loaded.load(std::memory_order_acquire)),
+          state(std::move(other.state))
+    {
+        std::scoped_lock lock(other.upload_mutex);
+        pending_pixels = std::move(other.pending_pixels);
+    }
+
+    ~texture() {
+        if(state) {
+            loading_state s = state->exchange(loading_state::destroyed, std::memory_order_acq_rel);
+            if(s == loading_state::loading) {
+                spdlog::debug("Waiting for texture upload to complete");
+                state->wait(loading_state::destroyed, std::memory_order_acquire);
+            }
+        }
+        if(gl_tex) {
+            gles::defer_delete_texture(gl_tex);
+            gl_tex = 0;
+        }
+    }
+
+    void create_image(int w, int h) {
+        if(width > 0 && height > 0) return;
+        width = w;
+        height = h;
+    }
+
+    void stage_pixels(std::vector<std::uint8_t>&& rgba) {
+        std::scoped_lock lock(upload_mutex);
+        pending_pixels = std::move(rgba);
+    }
+
+    // Must be called on the GL thread before sampling or partial uploads.
+    // Uses texture unit 15 so shader units 0..14 remain untouched.
+    std::uint32_t ensure_gl_uploaded() const {
+        auto& g = gles::gl();
+        if(!gl_tex && width > 0 && height > 0) {
+            g.ActiveTexture(gles::kTexture0 + 15);
+            g.GenTextures(1, &gl_tex);
+            g.BindTexture(gles::kTexture2d, gl_tex);
+            const auto internal = encoding == texture_encoding::linear ? gles::kRgba8 : gles::kSrgb8Alpha8;
+            g.TexStorage2D(gles::kTexture2d, 1, internal, width, height);
+            g.TexParameteri(gles::kTexture2d, gles::kTextureMinFilter, gles::kLinear);
+            g.TexParameteri(gles::kTexture2d, gles::kTextureMagFilter, gles::kLinear);
+            g.TexParameteri(gles::kTexture2d, gles::kTextureWrapS, gles::kClampToEdge);
+            g.TexParameteri(gles::kTexture2d, gles::kTextureWrapT, gles::kClampToEdge);
+            if(!debug_name.empty()) gles::set_object_label(gles::kObjectTexture, gl_tex, debug_name);
+        }
+        std::vector<std::uint8_t> pixels;
+        {
+            std::scoped_lock lock(upload_mutex);
+            if(!pending_pixels.empty()) pixels.swap(pending_pixels);
+        }
+        if(!pixels.empty() && gl_tex && width > 0 && height > 0) {
+            g.ActiveTexture(gles::kTexture0 + 15);
+            g.BindTexture(gles::kTexture2d, gl_tex);
+            g.PixelStorei(gles::kUnpackAlignment, 1);
+            g.PixelStorei(gles::kUnpackRowLength, 0);
+            g.TexSubImage2D(gles::kTexture2d, 0, 0, 0, width, height, gles::kRgba, gles::kUnsignedByte, pixels.data());
+        }
+        return gl_tex;
+    }
+
+    void name(std::string n) {
+        debug_name = std::move(n);
+        if(gl_tex) gles::set_object_label(gles::kObjectTexture, gl_tex, debug_name);
+    }
+    [[nodiscard]] rhi::PixelFormat pixel_format() const noexcept {
+        return encoding == texture_encoding::linear ? rhi::PixelFormat::RGBA8Unorm : rhi::PixelFormat::RGBA8Srgb;
+    }
+    double aspectRatio() const {
+        return height > 0 ? static_cast<double>(width) / height : 1.0;
+    }
+
+    int width{0};
+    int height{0};
+    texture_encoding encoding{texture_encoding::srgb};
+    mutable std::uint32_t gl_tex{0};
+    std::string debug_name{};
+    std::atomic_bool loaded{false};
+
+private:
+    mutable std::mutex upload_mutex{};
+    mutable std::vector<std::uint8_t> pending_pixels{};
+    std::shared_ptr<std::atomic<loading_state>> state = std::make_shared<std::atomic<loading_state>>(loading_state::none);
+    friend class resource_loader;
+};
+#endif
 
 }

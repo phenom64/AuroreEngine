@@ -58,29 +58,33 @@ if(AUROREENGINE_FIND_PACKAGES)
   find_package(SDL2_mixer REQUIRED)
   find_package(Freetype REQUIRED)
   find_package(glm REQUIRED)
-  find_package(Vulkan REQUIRED)
+  if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+    find_package(Vulkan REQUIRED)
+  endif()
 endif()
 
-FetchContent_Declare(
-  Vulkan-Hpp
-  GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Hpp.git
-  GIT_TAG        v1.4.325
-  GIT_SUBMODULES_RECURSE FALSE
-)
-set(VULKAN_HPP_BUILD_WITH_LOCAL_VULKAN_HPP ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(Vulkan-Hpp)
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  FetchContent_Declare(
+    Vulkan-Hpp
+    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Hpp.git
+    GIT_TAG        v1.4.325
+    GIT_SUBMODULES_RECURSE FALSE
+  )
+  set(VULKAN_HPP_BUILD_WITH_LOCAL_VULKAN_HPP ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(Vulkan-Hpp)
 
-FetchContent_Declare(
-  VulkanMemoryAllocator-Hpp
-  GIT_REPOSITORY https://github.com/YaaZ/VulkanMemoryAllocator-Hpp.git
-  GIT_TAG        73cdd838c425637c874d343ab0ceba5148189cbf
-  GIT_SUBMODULES_RECURSE FALSE
-  PATCH_COMMAND  ${CMAKE_COMMAND}
-    -DVMA_HPP_SOURCE_DIR=<SOURCE_DIR>
-    -DVULKAN_HPP_SOURCE_DIR=${vulkan-hpp_SOURCE_DIR}
-    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchVmaHpp.cmake
-)
-FetchContent_MakeAvailable(VulkanMemoryAllocator-Hpp)
+  FetchContent_Declare(
+    VulkanMemoryAllocator-Hpp
+    GIT_REPOSITORY https://github.com/YaaZ/VulkanMemoryAllocator-Hpp.git
+    GIT_TAG        73cdd838c425637c874d343ab0ceba5148189cbf
+    GIT_SUBMODULES_RECURSE FALSE
+    PATCH_COMMAND  ${CMAKE_COMMAND}
+      -DVMA_HPP_SOURCE_DIR=<SOURCE_DIR>
+      -DVULKAN_HPP_SOURCE_DIR=${vulkan-hpp_SOURCE_DIR}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchVmaHpp.cmake
+  )
+  FetchContent_MakeAvailable(VulkanMemoryAllocator-Hpp)
+endif()
 
 FetchContent_Declare(
   spdlog

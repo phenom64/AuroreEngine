@@ -3,11 +3,16 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 set(SOURCES
   frame_pacer.cpp
-  implementations.cpp
   phase.cpp
   resource_loader.cpp
   shaders.cpp
 )
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  list(APPEND SOURCES implementations.cpp)
+else()
+  list(APPEND SOURCES rhi/gles_loader.cpp)
+  set_source_files_properties(rhi/gles_loader.cpp PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+endif()
 set(MODULE_SOURCES
   auroreengine.cppm
 
@@ -64,9 +69,15 @@ target_link_libraries(auroreengine PUBLIC
   ${PROJECT_NAME}_glmModule
   ${PROJECT_NAME}_sdl2Module
   ${PROJECT_NAME}_spdlogModule
-  ${PROJECT_NAME}_VulkanHppModule
-  ${PROJECT_NAME}_vmaModule
 )
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  target_link_libraries(auroreengine PUBLIC
+    ${PROJECT_NAME}_VulkanHppModule
+    ${PROJECT_NAME}_vmaModule
+  )
+elseif(UNIX)
+  target_link_libraries(auroreengine PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_link_libraries(auroreengine PUBLIC Freetype::Freetype)
 # Header-only aurore/ contracts (audio, input) that engine services implement.
 target_link_libraries(auroreengine PUBLIC Aurore::Core)

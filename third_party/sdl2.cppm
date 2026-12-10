@@ -261,6 +261,20 @@ export namespace sdl {
         ALIAS_FUNCTION(LoadLoader, SDL_Vulkan_LoadLibrary);
         ALIAS_FUNCTION(UnloadLoader, SDL_Vulkan_UnloadLibrary);
     }
+
+    namespace gl {
+        using Context = SDL_GLContext;
+        ALIAS_FUNCTION(SetAttribute, SDL_GL_SetAttribute);
+        ALIAS_FUNCTION(CreateContext, SDL_GL_CreateContext);
+        ALIAS_FUNCTION(DeleteContext, SDL_GL_DeleteContext);
+        ALIAS_FUNCTION(MakeCurrent, SDL_GL_MakeCurrent);
+        ALIAS_FUNCTION(SwapWindow, SDL_GL_SwapWindow);
+        ALIAS_FUNCTION(SetSwapInterval, SDL_GL_SetSwapInterval);
+        ALIAS_FUNCTION(GetProcAddress, SDL_GL_GetProcAddress);
+        ALIAS_FUNCTION(GetDrawableSize, SDL_GL_GetDrawableSize);
+        ALIAS_FUNCTION(LoadLibrary, SDL_GL_LoadLibrary);
+        ALIAS_FUNCTION(UnloadLibrary, SDL_GL_UnloadLibrary);
+    }
 };
 
 export namespace sdl {

@@ -20,12 +20,17 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#if defined(AUROREENGINE_BACKEND_GLES32)
+#include "gles_loader.hpp"
+#endif
+
 // Thin compile-time render hardware interface. Clients describe pipelines,
 // targets and resources with :rhi.types and record through CommandList; the
-// backend (Vulkan today, GLES 3.2 under AUROREENGINE_BACKEND_GLES32) owns
+// backend (Vulkan or GLES 3.2 under AUROREENGINE_BACKEND_GLES32) owns
 // every API object, descriptor, barrier and layout transition.
 //
 // Resource-state invariant (Vulkan): every sampled image rests in
@@ -39,14 +44,16 @@ import :debug;
 import :texture;
 import :utils;
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
 import vma;
+#else
+import spdlog;
+#endif
 
 namespace auroreengine::rhi {
 
-#if defined(AUROREENGINE_BACKEND_GLES32)
-#error "The GLES 3.2 RHI backend is implemented in Pass 3; configure AUROREENGINE_BACKEND=VULKAN"
-#endif
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 
 namespace detail {
 
@@ -1706,5 +1713,1491 @@ inline vk::PresentModeKHR to_vk(PresentMode m) { return detail::to_vk(m); }
 inline SampleCount from_vk(vk::SampleCountFlagBits s) { return detail::from_vk(s); }
 inline PixelFormat from_vk(vk::Format f) { return detail::from_vk(f); }
 } // namespace interop
+
+#else // AUROREENGINE_BACKEND_GLES32
+
+export constexpr std::size_t kTransientChunkSize = 256 * 1024;
+inline constexpr std::uint32_t kPushConstantBinding = 16;
+inline constexpr std::size_t kPushConstantCapacity = 1024;
+
+namespace detail {
+
+struct GlFormat {
+  gles::GLenum internal{};
+  gles::GLenum format{};
+  gles::GLenum type{};
+};
+
+constexpr GlFormat to_gl(PixelFormat f) {
+  switch (f) {
+  case PixelFormat::RGBA8Unorm:
+  case PixelFormat::BGRA8Unorm: return {gles::kRgba8, gles::kRgba, gles::kUnsignedByte};
+  case PixelFormat::RGBA8Srgb:
+  case PixelFormat::BGRA8Srgb: return {gles::kSrgb8Alpha8, gles::kRgba, gles::kUnsignedByte};
+  case PixelFormat::R8Unorm: return {gles::kR8, gles::kRed, gles::kUnsignedByte};
+  case PixelFormat::RG8Unorm: return {gles::kRg8, gles::kRg, gles::kUnsignedByte};
+  case PixelFormat::R16F: return {gles::kR16f, gles::kRed, gles::kHalfFloat};
+  case PixelFormat::RG16F: return {gles::kRg16f, gles::kRg, gles::kHalfFloat};
+  case PixelFormat::RGBA16F: return {gles::kRgba16f, gles::kRgba, gles::kHalfFloat};
+  case PixelFormat::R32F: return {gles::kR32f, gles::kRed, gles::kFloat};
+  case PixelFormat::RGBA32F: return {gles::kRgba32f, gles::kRgba, gles::kFloat};
+  case PixelFormat::D32F: return {gles::kDepthComponent32f, gles::kDepthComponent, gles::kFloat};
+  case PixelFormat::D24S8: return {gles::kDepth24Stencil8, gles::kDepthStencil, gles::kUnsignedInt};
+  case PixelFormat::Undefined: break;
+  }
+  return {gles::kRgba8, gles::kRgba, gles::kUnsignedByte};
+}
+
+constexpr gles::GLenum to_gl(BlendFactor f) {
+  switch (f) {
+  case BlendFactor::Zero: return gles::kZero;
+  case BlendFactor::One: return gles::kOne;
+  case BlendFactor::SrcColor: return gles::kSrcColor;
+  case BlendFactor::OneMinusSrcColor: return gles::kOneMinusSrcColor;
+  case BlendFactor::DstColor: return gles::kDstColor;
+  case BlendFactor::OneMinusDstColor: return gles::kOneMinusDstColor;
+  case BlendFactor::SrcAlpha: return gles::kSrcAlpha;
+  case BlendFactor::OneMinusSrcAlpha: return gles::kOneMinusSrcAlpha;
+  case BlendFactor::DstAlpha: return gles::kDstAlpha;
+  case BlendFactor::OneMinusDstAlpha: return gles::kOneMinusDstAlpha;
+  case BlendFactor::ConstantColor: return gles::kConstantColor;
+  case BlendFactor::OneMinusConstantColor: return gles::kOneMinusConstantColor;
+  }
+  return gles::kOne;
+}
+
+constexpr gles::GLenum to_gl(BlendOp o) {
+  switch (o) {
+  case BlendOp::Add: return gles::kFuncAdd;
+  case BlendOp::Subtract: return gles::kFuncSubtract;
+  case BlendOp::ReverseSubtract: return gles::kFuncReverseSubtract;
+  case BlendOp::Min: return gles::kMin;
+  case BlendOp::Max: return gles::kMax;
+  }
+  return gles::kFuncAdd;
+}
+
+constexpr gles::GLenum to_gl(CompareOp c) {
+  switch (c) {
+  case CompareOp::Never: return gles::kNever;
+  case CompareOp::Less: return gles::kLess;
+  case CompareOp::Equal: return gles::kEqual;
+  case CompareOp::LessOrEqual: return gles::kLequal;
+  case CompareOp::Greater: return gles::kGreater;
+  case CompareOp::NotEqual: return gles::kNotequal;
+  case CompareOp::GreaterOrEqual: return gles::kGequal;
+  case CompareOp::Always: return gles::kAlways;
+  }
+  return gles::kAlways;
+}
+
+constexpr gles::GLenum to_gl(Topology t) {
+  switch (t) {
+  case Topology::TriangleList: return gles::kTriangles;
+  case Topology::TriangleStrip: return gles::kTriangleStrip;
+  case Topology::LineList: return gles::kLines;
+  case Topology::LineStrip: return gles::kLineStrip;
+  case Topology::PointList: return gles::kPoints;
+  }
+  return gles::kTriangles;
+}
+
+constexpr gles::GLenum to_gl(AddressMode a) {
+  switch (a) {
+  case AddressMode::Repeat: return gles::kRepeat;
+  case AddressMode::MirroredRepeat: return gles::kMirroredRepeat;
+  case AddressMode::ClampToEdge: return gles::kClampToEdge;
+  case AddressMode::ClampToBorder: return gles::kClampToBorder;
+  }
+  return gles::kClampToEdge;
+}
+
+constexpr gles::GLenum to_gl_min_filter(Filter min_f, MipmapMode mip, float max_lod) {
+  if (max_lod <= 0.0F) return min_f == Filter::Nearest ? gles::kNearest : gles::kLinear;
+  if (min_f == Filter::Nearest)
+    return mip == MipmapMode::Nearest ? gles::kNearestMipmapNearest : gles::kNearestMipmapLinear;
+  return mip == MipmapMode::Nearest ? gles::kLinearMipmapNearest : gles::kLinearMipmapLinear;
+}
+
+struct GlVertexFormat {
+  gles::GLint count{};
+  gles::GLenum type{};
+  bool normalized{false};
+  bool integer{false};
+};
+
+constexpr GlVertexFormat to_gl(VertexFormat f) {
+  switch (f) {
+  case VertexFormat::Float: return {1, gles::kFloat, false, false};
+  case VertexFormat::Float2: return {2, gles::kFloat, false, false};
+  case VertexFormat::Float3: return {3, gles::kFloat, false, false};
+  case VertexFormat::Float4: return {4, gles::kFloat, false, false};
+  case VertexFormat::UByte4Norm: return {4, gles::kUnsignedByte, true, false};
+  case VertexFormat::UShort2Norm: return {2, gles::kUnsignedShort, true, false};
+  case VertexFormat::UInt: return {1, gles::kUnsignedInt, false, true};
+  case VertexFormat::UInt2: return {2, gles::kUnsignedInt, false, true};
+  case VertexFormat::Int: return {1, gles::kInt, false, true};
+  case VertexFormat::Int2: return {2, gles::kInt, false, true};
+  }
+  return {1, gles::kFloat, false, false};
+}
+
+inline void apply_swizzle(gles::GLenum target, Swizzle s) {
+  auto &g = gles::gl();
+  if (s == Swizzle::RRR1) {
+    g.TexParameteri(target, gles::kTextureSwizzleR, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleG, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleB, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleA, static_cast<gles::GLint>(gles::kOne));
+  } else if (s == Swizzle::RRRR) {
+    g.TexParameteri(target, gles::kTextureSwizzleR, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleG, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleB, static_cast<gles::GLint>(gles::kRed));
+    g.TexParameteri(target, gles::kTextureSwizzleA, static_cast<gles::GLint>(gles::kRed));
+  }
+}
+
+// SPIRV-Cross emits push-constant blocks as `layout(std140) uniform <BlockName>`
+// (without `binding =`), while regular UBOs always carry `binding = N`.
+inline void collect_push_blocks(std::string_view glsl, std::vector<std::string> &out) {
+  constexpr std::string_view kNeedle = "layout(std140) uniform ";
+  std::size_t pos = 0;
+  while ((pos = glsl.find(kNeedle, pos)) != std::string_view::npos) {
+    pos += kNeedle.size();
+    while (pos < glsl.size() && (glsl[pos] == ' ' || glsl[pos] == '\t')) ++pos;
+    const std::size_t start = pos;
+    while (pos < glsl.size() &&
+           ((glsl[pos] >= 'a' && glsl[pos] <= 'z') || (glsl[pos] >= 'A' && glsl[pos] <= 'Z') ||
+            (glsl[pos] >= '0' && glsl[pos] <= '9') || glsl[pos] == '_'))
+      ++pos;
+    if (pos > start) {
+      std::string name(glsl.substr(start, pos - start));
+      if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(std::move(name));
+    }
+  }
+}
+
+inline gles::GLuint compile_shader(gles::GLenum stage, std::string_view source, const std::string &name) {
+  auto &g = gles::gl();
+  if (source.empty()) throw std::runtime_error("rhi(GLES32): empty ESSL source for '" + name + "'");
+  const gles::GLuint shader = g.CreateShader(stage);
+  const auto *ptr = source.data();
+  const auto len = static_cast<gles::GLint>(source.size());
+  g.ShaderSource(shader, 1, &ptr, &len);
+  g.CompileShader(shader);
+  gles::GLint ok = 0;
+  g.GetShaderiv(shader, gles::kCompileStatus, &ok);
+  if (!ok) {
+    gles::GLint log_len = 0;
+    g.GetShaderiv(shader, gles::kInfoLogLength, &log_len);
+    std::string log(static_cast<std::size_t>(std::max(1, log_len)), '\0');
+    g.GetShaderInfoLog(shader, log_len, nullptr, log.data());
+    g.DeleteShader(shader);
+    throw std::runtime_error("rhi(GLES32): shader compile failed for '" + name + "': " + log);
+  }
+  return shader;
+}
+
+inline std::uint32_t clamp_samples(SampleCount s) {
+  const int want = static_cast<int>(s);
+  const int max_s = gles::caps().max_samples;
+  if (want <= 1 || max_s <= 1) return 1;
+  return static_cast<std::uint32_t>(std::min(want, max_s));
+}
+
+} // namespace detail
+
+export class Device;
+export class CommandList;
+export class Pipeline;
+export class RenderTarget;
+export class PresentTarget;
+export class Texture;
+
+export class PassRef {
+public:
+  PassRef() = default;
+  [[nodiscard]] SampleCount samples() const noexcept { return samples_; }
+  [[nodiscard]] bool has_depth() const noexcept { return depth_; }
+  [[nodiscard]] explicit operator bool() const noexcept { return id_ != 0; }
+  bool operator==(const PassRef &o) const noexcept { return id_ == o.id_ && samples_ == o.samples_ && depth_ == o.depth_; }
+
+private:
+  PassRef(SampleCount samples, bool depth, std::uint64_t id) : samples_(samples), depth_(depth), id_(id) {}
+  static std::uint64_t next_id() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return ++counter;
+  }
+  SampleCount samples_{SampleCount::e1};
+  bool depth_{false};
+  std::uint64_t id_{0};
+  friend class Pipeline;
+  friend class CommandList;
+  friend class RenderTarget;
+  friend class PresentTarget;
+  friend class Device;
+};
+
+export class TextureRef {
+public:
+  TextureRef() = default;
+  [[nodiscard]] PixelFormat format() const noexcept { return format_; }
+  [[nodiscard]] Extent2D extent() const noexcept { return extent_; }
+  [[nodiscard]] explicit operator bool() const noexcept { return tex_ != 0; }
+  bool operator==(const TextureRef &o) const noexcept { return tex_ == o.tex_ && target_ == o.target_; }
+
+private:
+  TextureRef(gles::GLuint tex, gles::GLenum target, PixelFormat format, Extent2D extent)
+      : tex_(tex), target_(target), format_(format), extent_(extent) {}
+  gles::GLuint tex_{0};
+  gles::GLenum target_{gles::kTexture2d};
+  PixelFormat format_{PixelFormat::Undefined};
+  Extent2D extent_{};
+  friend class CommandList;
+  friend class Texture;
+  friend class RenderTarget;
+  friend TextureRef texture_ref(const auroreengine::texture &);
+};
+
+export class Buffer {
+public:
+  Buffer() = default;
+  Buffer(const Buffer &) = delete;
+  Buffer &operator=(const Buffer &) = delete;
+  Buffer(Buffer &&o) noexcept { *this = std::move(o); }
+  Buffer &operator=(Buffer &&o) noexcept {
+    if (this != &o) {
+      reset();
+      gl_buf_ = std::exchange(o.gl_buf_, 0u);
+      target_ = o.target_;
+      usage_ = o.usage_;
+      memory_ = o.memory_;
+      cpu_ = std::move(o.cpu_);
+      size_ = std::exchange(o.size_, 0);
+      dirty_ = std::exchange(o.dirty_, false);
+    }
+    return *this;
+  }
+  ~Buffer() { reset(); }
+
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] void *mapped() const noexcept { return cpu_.empty() ? nullptr : const_cast<std::byte *>(cpu_.data()); }
+  [[nodiscard]] std::span<std::byte> bytes() const noexcept {
+    return {static_cast<std::byte *>(mapped()), cpu_.empty() ? 0 : size_};
+  }
+  [[nodiscard]] explicit operator bool() const noexcept { return size_ != 0; }
+
+  void write(std::size_t offset, const void *data, std::size_t size) {
+    if (cpu_.empty()) throw std::logic_error("rhi::Buffer::write on an unmapped buffer");
+    if (offset + size > size_) throw std::out_of_range("rhi::Buffer::write out of range");
+    std::memcpy(cpu_.data() + offset, data, size);
+    if (gl_buf_) {
+      auto &g = gles::gl();
+      g.BindBuffer(gles::kCopyWriteBuffer, gl_buf_);
+      g.BufferSubData(gles::kCopyWriteBuffer, static_cast<gles::GLintptr>(offset),
+                      static_cast<gles::GLsizeiptr>(size), cpu_.data() + offset);
+      dirty_ = false;
+    } else {
+      dirty_ = true;
+    }
+  }
+  void flush(std::size_t offset = 0, std::size_t size = 0) {
+    if (!gl_buf_ || cpu_.empty()) return;
+    const std::size_t sz = size ? std::min(size, size_ - offset) : (size_ - offset);
+    if (sz == 0) return;
+    auto &g = gles::gl();
+    g.BindBuffer(gles::kCopyWriteBuffer, gl_buf_);
+    g.BufferSubData(gles::kCopyWriteBuffer, static_cast<gles::GLintptr>(offset),
+                    static_cast<gles::GLsizeiptr>(sz), cpu_.data() + offset);
+    dirty_ = false;
+  }
+  void invalidate() noexcept {}
+  template <typename T> void write(const T &value, std::size_t offset = 0) { write(offset, &value, sizeof(T)); }
+
+  void reset() noexcept {
+    if (gl_buf_ && gles::gl().DeleteBuffers) gles::gl().DeleteBuffers(1, &gl_buf_);
+    gl_buf_ = 0;
+    cpu_.clear();
+    size_ = 0;
+    dirty_ = false;
+  }
+
+private:
+  void sync_if_dirty() const {
+    if (gl_buf_ && dirty_ && !cpu_.empty()) {
+      auto &g = gles::gl();
+      g.BindBuffer(gles::kCopyWriteBuffer, gl_buf_);
+      g.BufferSubData(gles::kCopyWriteBuffer, 0, static_cast<gles::GLsizeiptr>(size_), cpu_.data());
+      dirty_ = false;
+    }
+  }
+
+  gles::GLuint gl_buf_{0};
+  gles::GLenum target_{gles::kArrayBuffer};
+  BufferUsageFlags usage_{};
+  MemoryHint memory_{MemoryHint::GpuOnly};
+  mutable std::vector<std::byte> cpu_{};
+  std::size_t size_{0};
+  mutable bool dirty_{false};
+  friend class Device;
+  friend class CommandList;
+};
+
+export class Sampler {
+public:
+  Sampler() = default;
+  Sampler(const Sampler &) = delete;
+  Sampler &operator=(const Sampler &) = delete;
+  Sampler(Sampler &&o) noexcept : sampler_(std::exchange(o.sampler_, 0u)) {}
+  Sampler &operator=(Sampler &&o) noexcept {
+    if (this != &o) {
+      if (sampler_ && gles::gl().DeleteSamplers) gles::gl().DeleteSamplers(1, &sampler_);
+      sampler_ = std::exchange(o.sampler_, 0u);
+    }
+    return *this;
+  }
+  ~Sampler() {
+    if (sampler_ && gles::gl().DeleteSamplers) gles::gl().DeleteSamplers(1, &sampler_);
+  }
+  [[nodiscard]] explicit operator bool() const noexcept { return sampler_ != 0; }
+
+private:
+  gles::GLuint sampler_{0};
+  friend class Device;
+  friend class CommandList;
+};
+
+export struct TextureDesc {
+  Extent2D extent{};
+  PixelFormat format{PixelFormat::RGBA8Unorm};
+  TextureUsageFlags usage{TextureUsageFlags(TextureUsage::Sampled) | TextureUsage::TransferDst};
+  SampleCount samples{SampleCount::e1};
+  std::uint32_t mip_levels{1};
+  bool cube{false};
+  Swizzle swizzle{Swizzle::Identity};
+  PixelFormat view_format{PixelFormat::Undefined};
+  std::string debug_name{};
+};
+
+export constexpr std::uint32_t full_mip_count(Extent2D e) {
+  std::uint32_t levels = 1;
+  for (std::uint32_t m = std::max(e.width, e.height); m > 1; m >>= 1) ++levels;
+  return levels;
+}
+
+export class Texture {
+public:
+  Texture() = default;
+  Texture(const Texture &) = delete;
+  Texture &operator=(const Texture &) = delete;
+  Texture(Texture &&o) noexcept { *this = std::move(o); }
+  Texture &operator=(Texture &&o) noexcept {
+    if (this != &o) {
+      reset();
+      tex_ = std::exchange(o.tex_, 0u);
+      view_tex_ = std::exchange(o.view_tex_, 0u);
+      alias_tex_ = std::exchange(o.alias_tex_, 0u);
+      target_ = o.target_;
+      desc_ = std::move(o.desc_);
+    }
+    return *this;
+  }
+  ~Texture() { reset(); }
+
+  [[nodiscard]] TextureRef ref() const noexcept {
+    const gles::GLuint sampled = view_tex_ ? view_tex_ : (alias_tex_ ? alias_tex_ : tex_);
+    const PixelFormat fmt = desc_.view_format != PixelFormat::Undefined ? desc_.view_format : desc_.format;
+    return TextureRef(sampled, target_, fmt, desc_.extent);
+  }
+  [[nodiscard]] Extent2D extent() const noexcept { return desc_.extent; }
+  [[nodiscard]] PixelFormat format() const noexcept { return desc_.format; }
+  [[nodiscard]] const TextureDesc &desc() const noexcept { return desc_; }
+  [[nodiscard]] explicit operator bool() const noexcept { return tex_ != 0; }
+
+  void reset() noexcept {
+    auto &g = gles::gl();
+    if (g.DeleteTextures) {
+      if (view_tex_) g.DeleteTextures(1, &view_tex_);
+      if (alias_tex_) g.DeleteTextures(1, &alias_tex_);
+      if (tex_) g.DeleteTextures(1, &tex_);
+    }
+    view_tex_ = alias_tex_ = tex_ = 0;
+  }
+
+private:
+  gles::GLuint tex_{0};
+  gles::GLuint view_tex_{0};  // GL_OES_texture_view zero-copy alias
+  gles::GLuint alias_tex_{0}; // fallback bit-preserving copy target
+  gles::GLenum target_{gles::kTexture2d};
+  TextureDesc desc_{};
+  friend class Device;
+  friend class CommandList;
+  friend class RenderTarget;
+  friend class PresentTarget;
+};
+
+export struct RenderTargetDesc {
+  Extent2D extent{};
+  PixelFormat color_format{PixelFormat::RGBA8Unorm};
+  PixelFormat depth_format{PixelFormat::Undefined};
+  SampleCount samples{SampleCount::e1};
+  LoadOp color_load{LoadOp::Clear};
+  LoadOp depth_load{LoadOp::Clear};
+  PixelFormat sampled_format{PixelFormat::Undefined};
+  TextureUsageFlags color_usage{};
+  bool depth_on_demand{false};
+  std::string debug_name{};
+};
+
+export class RenderTarget {
+public:
+  RenderTarget() = default;
+  RenderTarget(const RenderTarget &) = delete;
+  RenderTarget &operator=(const RenderTarget &) = delete;
+  RenderTarget(RenderTarget &&o) noexcept { *this = std::move(o); }
+  RenderTarget &operator=(RenderTarget &&o) noexcept {
+    if (this != &o) {
+      reset();
+      desc_ = std::move(o.desc_);
+      color_ = std::move(o.color_);
+      fbo_ = std::exchange(o.fbo_, 0u);
+      depth_fbo_ = std::exchange(o.depth_fbo_, 0u);
+      resolve_fbo_ = std::exchange(o.resolve_fbo_, 0u);
+      msaa_color_rbo_ = std::exchange(o.msaa_color_rbo_, 0u);
+      depth_rbo_ = std::exchange(o.depth_rbo_, 0u);
+      use_ext_msaa_ = std::exchange(o.use_ext_msaa_, false);
+      effective_samples_ = std::exchange(o.effective_samples_, 1u);
+      pass_id_ = std::exchange(o.pass_id_, 0u);
+      depth_pass_id_ = std::exchange(o.depth_pass_id_, 0u);
+    }
+    return *this;
+  }
+  ~RenderTarget() { reset(); }
+
+  [[nodiscard]] PassRef pass() const noexcept { return depth_pass_id_ ? depth_pass() : color_pass(); }
+  [[nodiscard]] PassRef color_pass() const noexcept { return PassRef(desc_.samples, false, pass_id_); }
+  [[nodiscard]] PassRef depth_pass() const noexcept { return PassRef(desc_.samples, true, depth_pass_id_); }
+  [[nodiscard]] bool depth_ready() const noexcept { return depth_fbo_ != 0; }
+  [[nodiscard]] TextureRef color() const noexcept { return color_.ref(); }
+  [[nodiscard]] Extent2D extent() const noexcept { return desc_.extent; }
+  [[nodiscard]] const RenderTargetDesc &desc() const noexcept { return desc_; }
+  [[nodiscard]] explicit operator bool() const noexcept { return fbo_ != 0; }
+
+  void reset() noexcept {
+    auto &g = gles::gl();
+    if (g.DeleteFramebuffers) {
+      if (fbo_) g.DeleteFramebuffers(1, &fbo_);
+      if (depth_fbo_) g.DeleteFramebuffers(1, &depth_fbo_);
+      if (resolve_fbo_) g.DeleteFramebuffers(1, &resolve_fbo_);
+    }
+    if (g.DeleteRenderbuffers) {
+      if (msaa_color_rbo_) g.DeleteRenderbuffers(1, &msaa_color_rbo_);
+      if (depth_rbo_) g.DeleteRenderbuffers(1, &depth_rbo_);
+    }
+    fbo_ = depth_fbo_ = resolve_fbo_ = msaa_color_rbo_ = depth_rbo_ = 0;
+    color_.reset();
+  }
+
+private:
+  RenderTargetDesc desc_{};
+  Texture color_{};
+  gles::GLuint fbo_{0};
+  gles::GLuint depth_fbo_{0};
+  gles::GLuint resolve_fbo_{0};
+  gles::GLuint msaa_color_rbo_{0};
+  gles::GLuint depth_rbo_{0};
+  bool use_ext_msaa_{false};
+  std::uint32_t effective_samples_{1};
+  std::uint64_t pass_id_{0}, depth_pass_id_{0};
+  friend class Device;
+  friend class CommandList;
+  friend class PresentTarget;
+};
+
+export struct PresentTargetDesc {
+  SampleCount samples{SampleCount::e1};
+  const RenderTarget *share_msaa{nullptr};
+  std::string debug_name{};
+};
+
+export class PresentTarget {
+public:
+  PresentTarget() = default;
+  PresentTarget(PresentTarget &&) noexcept = default;
+  PresentTarget &operator=(PresentTarget &&) noexcept = default;
+
+  [[nodiscard]] PassRef pass() const noexcept { return target_.color_pass(); }
+  [[nodiscard]] Extent2D extent() const noexcept { return target_.extent(); }
+  [[nodiscard]] std::uint32_t image_count() const noexcept { return 1u; }
+  [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(target_); }
+
+  // Internal helpers for window::loop() presentation / readback.
+  [[nodiscard]] gles::GLuint resolved_fbo() const noexcept {
+    return target_.resolve_fbo_ ? target_.resolve_fbo_ : target_.fbo_;
+  }
+  [[nodiscard]] gles::GLuint color_texture() const noexcept { return target_.color_.tex_; }
+
+private:
+  PresentTargetDesc desc_{};
+  RenderTarget target_{};
+  friend class Device;
+  friend class CommandList;
+};
+
+export struct PipelineDesc {
+  ShaderBlob vertex{};
+  ShaderBlob fragment{};
+  std::vector<VertexBinding> vertex_bindings{};
+  std::vector<VertexAttribute> vertex_attributes{};
+  std::vector<BindingDesc> bindings{};
+  std::uint32_t push_constant_size{0};
+  ShaderStageFlags push_constant_stages{kGraphicsStages};
+  Topology topology{Topology::TriangleList};
+  bool primitive_restart{false};
+  CullMode cull{CullMode::None};
+  FrontFace front_face{FrontFace::CounterClockwise};
+  bool depth_test{false};
+  bool depth_write{false};
+  CompareOp depth_compare{CompareOp::LessOrEqual};
+  BlendState blend{};
+  std::string debug_name{};
+};
+
+export class Pipeline {
+public:
+  Pipeline() = default;
+  Pipeline(const Pipeline &) = delete;
+  Pipeline &operator=(const Pipeline &) = delete;
+  Pipeline(Pipeline &&o) noexcept { *this = std::move(o); }
+  Pipeline &operator=(Pipeline &&o) noexcept {
+    if (this != &o) {
+      reset();
+      program_ = std::exchange(o.program_, 0u);
+      vao_ = std::exchange(o.vao_, 0u);
+      base_instance_loc_ = std::exchange(o.base_instance_loc_, -1);
+      binding_strides_ = o.binding_strides_;
+      binding_per_instance_ = o.binding_per_instance_;
+      binding_mask_ = std::exchange(o.binding_mask_, 0u);
+      desc_ = std::move(o.desc_);
+    }
+    return *this;
+  }
+  ~Pipeline() { reset(); }
+
+  void prepare(std::span<const PassRef>) {}
+  void prepare(std::initializer_list<PassRef>) {}
+  [[nodiscard]] bool prepared_for(PassRef) const noexcept { return program_ != 0; }
+  [[nodiscard]] explicit operator bool() const noexcept { return program_ != 0; }
+  [[nodiscard]] const PipelineDesc &desc() const noexcept { return desc_; }
+
+  void reset() noexcept {
+    auto &g = gles::gl();
+    if (vao_ && g.DeleteVertexArrays) g.DeleteVertexArrays(1, &vao_);
+    if (program_ && g.DeleteProgram) g.DeleteProgram(program_);
+    vao_ = 0;
+    program_ = 0;
+    base_instance_loc_ = -1;
+    binding_mask_ = 0;
+  }
+
+private:
+  gles::GLuint program_{0};
+  gles::GLuint vao_{0};
+  gles::GLint base_instance_loc_{-1};
+  std::array<std::uint32_t, 8> binding_strides_{};
+  std::array<bool, 8> binding_per_instance_{};
+  std::uint32_t binding_mask_{0};
+  PipelineDesc desc_{};
+  friend class Device;
+  friend class CommandList;
+};
+
+export class CommandList {
+public:
+  static constexpr std::uint32_t kMaxBindings = 16;
+
+  void begin_pass(RenderTarget &target, std::span<const ClearValue> clears = {}, bool with_depth = true);
+  void begin_pass(PresentTarget &target, std::uint32_t /*image*/, ClearValue clear = {});
+  void end_pass();
+
+  void set_viewport(const Viewport &v) {
+    auto &g = gles::gl();
+    g.Viewport(static_cast<gles::GLint>(v.x), static_cast<gles::GLint>(v.y),
+               static_cast<gles::GLsizei>(v.width), static_cast<gles::GLsizei>(v.height));
+  }
+  void set_scissor(const Rect2D &r) {
+    auto &g = gles::gl();
+    g.Enable(gles::kScissorTest);
+    g.Scissor(r.offset.x, r.offset.y, static_cast<gles::GLsizei>(r.extent.width),
+              static_cast<gles::GLsizei>(r.extent.height));
+  }
+  void set_viewport_scissor(Extent2D e) {
+    set_viewport(Viewport::full(e));
+    set_scissor(Rect2D{{0, 0}, e});
+  }
+
+  void bind_pipeline(Pipeline &pipeline);
+  void push_constants(const void *data, std::uint32_t size, std::uint32_t offset = 0);
+  template <typename T> void push_constants(const T &value) {
+    push_constants(&value, static_cast<std::uint32_t>(sizeof(T)));
+  }
+
+  void bind_uniform(std::uint32_t binding, const Buffer &buffer, std::size_t offset = 0, std::size_t range = 0);
+  void bind_storage(std::uint32_t binding, const Buffer &buffer, std::size_t offset = 0, std::size_t range = 0) {
+    bind_uniform(binding, buffer, offset, range);
+  }
+  void bind_uniform_data(std::uint32_t binding, const void *data, std::size_t size);
+  template <typename T> void bind_uniform_data(std::uint32_t binding, const T &value) {
+    bind_uniform_data(binding, &value, sizeof(T));
+  }
+  void bind_storage_data(std::uint32_t binding, const void *data, std::size_t size) {
+    bind_uniform_data(binding, data, size);
+  }
+  void bind_texture(std::uint32_t binding, TextureRef texture, const Sampler &sampler);
+
+  void bind_vertex_data(std::uint32_t slot, const void *data, std::size_t size);
+  void bind_vertex_buffer(std::uint32_t slot, const Buffer &buffer, std::size_t offset = 0);
+  void bind_index_buffer(const Buffer &buffer, IndexType type, std::size_t offset = 0);
+
+  void draw(std::uint32_t vertices, std::uint32_t instances = 1, std::uint32_t first_vertex = 0,
+            std::uint32_t first_instance = 0);
+  void draw_indexed(std::uint32_t indices, std::uint32_t instances = 1, std::uint32_t first_index = 0,
+                    std::int32_t vertex_offset = 0, std::uint32_t first_instance = 0);
+
+  void upload(Texture &texture, const Buffer &staging, std::span<const TextureUpload> regions,
+              bool generate_mips = false);
+  void upload(Texture &texture, const Buffer &staging, std::initializer_list<TextureUpload> regions,
+              bool generate_mips = false) {
+    upload(texture, staging, std::span<const TextureUpload>(regions.begin(), regions.size()), generate_mips);
+  }
+  void upload(RenderTarget &target, const Buffer &staging, std::initializer_list<TextureUpload> regions) {
+    upload(target.color_, staging, std::span<const TextureUpload>(regions.begin(), regions.size()));
+  }
+  void upload(auroreengine::texture &texture, const Buffer &staging);
+  void upload(auroreengine::texture &texture, const Buffer &staging, std::span<const TextureUpload> regions);
+  void copy(const RenderTarget &source, auroreengine::texture &destination);
+  void read_back(const Texture &texture, Buffer &destination);
+  void read_back(const RenderTarget &target, Buffer &destination) { read_back(target.color_, destination); }
+  void read_back(const auroreengine::texture &texture, Buffer &destination);
+
+  [[nodiscard]] PassRef pass() const noexcept;
+  [[nodiscard]] Extent2D extent() const noexcept;
+  [[nodiscard]] PresentTarget *last_present() const noexcept;
+
+private:
+  explicit CommandList(Device &device) : device_(&device) {}
+  void flush(const char *what, std::uint32_t first_instance);
+
+  // CommandList is a lightweight handle like vk::CommandBuffer; all mutable
+  // recording/GL state lives on Device so copied CommandLists stay coherent.
+  Device *device_{};
+  friend class Device;
+};
+
+export class Device {
+public:
+  Device() {
+    auto &g = gles::gl();
+    ubo_align_ = static_cast<std::size_t>(std::max(16, gles::caps().ubo_offset_alignment));
+    g.GenBuffers(1, &push_ubo_);
+    g.BindBuffer(gles::kUniformBuffer, push_ubo_);
+    g.BufferData(gles::kUniformBuffer, static_cast<gles::GLsizeiptr>(kPushConstantCapacity), nullptr, gles::kDynamicDraw);
+    g.GenBuffers(1, &transient_buf_);
+    g.BindBuffer(gles::kCopyWriteBuffer, transient_buf_);
+    g.BufferData(gles::kCopyWriteBuffer, static_cast<gles::GLsizeiptr>(kTransientChunkSize), nullptr, gles::kStreamDraw);
+    g.GenFramebuffers(1, &scratch_fbo_);
+  }
+  Device(const Device &) = delete;
+  Device &operator=(const Device &) = delete;
+  ~Device() {
+    auto &g = gles::gl();
+    gles::drain_deferred_deletes();
+    if (push_ubo_ && g.DeleteBuffers) g.DeleteBuffers(1, &push_ubo_);
+    if (transient_buf_ && g.DeleteBuffers) g.DeleteBuffers(1, &transient_buf_);
+    for (auto b : extra_transient_bufs_)
+      if (b && g.DeleteBuffers) g.DeleteBuffers(1, &b);
+    if (scratch_fbo_ && g.DeleteFramebuffers) g.DeleteFramebuffers(1, &scratch_fbo_);
+  }
+
+  class Submission {
+  public:
+    Submission() = default;
+    void wait() { if (gles::gl().Finish) gles::gl().Finish(); }
+    [[nodiscard]] bool done() const noexcept { return true; }
+  };
+
+  template <typename Record> [[nodiscard]] Submission submit(Record &&record) {
+    CommandList list = begin_commands();
+    std::forward<Record>(record)(list);
+    if (gles::gl().Flush) gles::gl().Flush();
+    return {};
+  }
+  template <typename Record> void execute(Record &&record) {
+    CommandList list = begin_commands();
+    std::forward<Record>(record)(list);
+    if (gles::gl().Finish) gles::gl().Finish();
+  }
+
+  [[nodiscard]] CommandList begin_commands() {
+    state_ = {};
+    return CommandList(*this);
+  }
+
+  struct MemoryBudget { std::uint64_t usage{}, budget{}; };
+  [[nodiscard]] MemoryBudget memory_budget() const noexcept { return {}; }
+  [[nodiscard]] std::size_t non_coherent_atom_size() const noexcept { return 64; }
+
+  void begin_frame(std::uint32_t /*slot*/) {
+    gles::drain_deferred_deletes();
+    auto &g = gles::gl();
+    transient_used_ = 0;
+    transient_chunk_idx_ = 0;
+    g.BindBuffer(gles::kCopyWriteBuffer, transient_buf_);
+    g.BufferData(gles::kCopyWriteBuffer, static_cast<gles::GLsizeiptr>(kTransientChunkSize), nullptr, gles::kStreamDraw);
+  }
+
+  [[nodiscard]] Buffer create_buffer(std::size_t size, BufferUsageFlags usage, MemoryHint memory,
+                                     const std::string &debug_name = {}) {
+    Buffer out;
+    out.size_ = size;
+    out.usage_ = usage;
+    out.memory_ = memory;
+    if (memory != MemoryHint::GpuOnly) out.cpu_.resize(size);
+    const bool needs_gl = usage.has(BufferUsage::Vertex) || usage.has(BufferUsage::Index) ||
+                          usage.has(BufferUsage::Uniform) || usage.has(BufferUsage::Storage);
+    if (needs_gl && size > 0) {
+      auto &g = gles::gl();
+      out.target_ = usage.has(BufferUsage::Index) ? gles::kElementArrayBuffer
+                    : usage.has(BufferUsage::Uniform) ? gles::kUniformBuffer
+                    : usage.has(BufferUsage::Storage) ? gles::kShaderStorageBuffer
+                                                      : gles::kArrayBuffer;
+      g.GenBuffers(1, &out.gl_buf_);
+      g.BindBuffer(gles::kCopyWriteBuffer, out.gl_buf_);
+      g.BufferData(gles::kCopyWriteBuffer, static_cast<gles::GLsizeiptr>(size), nullptr,
+                   memory == MemoryHint::GpuOnly ? gles::kStaticDraw : gles::kDynamicDraw);
+      gles::set_object_label(gles::kObjectBuffer, out.gl_buf_, debug_name);
+    }
+    return out;
+  }
+
+  [[nodiscard]] Sampler create_sampler(const SamplerDesc &d) {
+    auto &g = gles::gl();
+    Sampler out;
+    g.GenSamplers(1, &out.sampler_);
+    g.SamplerParameteri(out.sampler_, gles::kTextureMagFilter,
+                        static_cast<gles::GLint>(d.mag_filter == Filter::Nearest ? gles::kNearest : gles::kLinear));
+    g.SamplerParameteri(out.sampler_, gles::kTextureMinFilter,
+                        static_cast<gles::GLint>(detail::to_gl_min_filter(d.min_filter, d.mipmap_mode, d.max_lod)));
+    g.SamplerParameteri(out.sampler_, gles::kTextureWrapS, static_cast<gles::GLint>(detail::to_gl(d.address_u)));
+    g.SamplerParameteri(out.sampler_, gles::kTextureWrapT, static_cast<gles::GLint>(detail::to_gl(d.address_v)));
+    g.SamplerParameteri(out.sampler_, gles::kTextureWrapR, static_cast<gles::GLint>(detail::to_gl(d.address_w)));
+    g.SamplerParameterf(out.sampler_, gles::kTextureMinLod, d.min_lod);
+    g.SamplerParameterf(out.sampler_, gles::kTextureMaxLod, d.max_lod);
+    if (d.max_anisotropy > 1.0F && gles::caps().texture_filter_anisotropic) {
+      g.SamplerParameterf(out.sampler_, gles::kTextureMaxAnisotropyExt,
+                          std::min(d.max_anisotropy, gles::caps().max_anisotropy));
+    }
+    return out;
+  }
+
+  [[nodiscard]] Texture create_texture(TextureDesc d) {
+    auto &g = gles::gl();
+    Texture out;
+    if (d.mip_levels == 0) d.mip_levels = full_mip_count(d.extent);
+    out.target_ = d.cube ? gles::kTextureCubeMap : gles::kTexture2d;
+    const auto fmt = detail::to_gl(d.format);
+    g.ActiveTexture(gles::kTexture0 + 15);
+    g.GenTextures(1, &out.tex_);
+    g.BindTexture(out.target_, out.tex_);
+    g.TexStorage2D(out.target_, static_cast<gles::GLsizei>(d.mip_levels), fmt.internal,
+                   static_cast<gles::GLsizei>(d.extent.width), static_cast<gles::GLsizei>(d.extent.height));
+    g.TexParameteri(out.target_, gles::kTextureMinFilter,
+                    static_cast<gles::GLint>(d.mip_levels > 1 ? gles::kLinearMipmapLinear : gles::kLinear));
+    g.TexParameteri(out.target_, gles::kTextureMagFilter, static_cast<gles::GLint>(gles::kLinear));
+    g.TexParameteri(out.target_, gles::kTextureWrapS, static_cast<gles::GLint>(gles::kClampToEdge));
+    g.TexParameteri(out.target_, gles::kTextureWrapT, static_cast<gles::GLint>(gles::kClampToEdge));
+    detail::apply_swizzle(out.target_, d.swizzle);
+    gles::set_object_label(gles::kObjectTexture, out.tex_, d.debug_name);
+
+    const bool reinterpreted = d.view_format != PixelFormat::Undefined && d.view_format != d.format;
+    if (reinterpreted) {
+      const auto vfmt = detail::to_gl(d.view_format);
+      if (gles::caps().texture_view && !d.cube) {
+        g.GenTextures(1, &out.view_tex_);
+        g.TextureViewOES(out.view_tex_, gles::kTexture2d, out.tex_, vfmt.internal, 0, d.mip_levels, 0, 1);
+        g.BindTexture(gles::kTexture2d, out.view_tex_);
+        detail::apply_swizzle(gles::kTexture2d, d.swizzle);
+      } else {
+        g.GenTextures(1, &out.alias_tex_);
+        g.BindTexture(out.target_, out.alias_tex_);
+        g.TexStorage2D(out.target_, static_cast<gles::GLsizei>(d.mip_levels), vfmt.internal,
+                       static_cast<gles::GLsizei>(d.extent.width), static_cast<gles::GLsizei>(d.extent.height));
+        g.TexParameteri(out.target_, gles::kTextureMinFilter, static_cast<gles::GLint>(gles::kLinear));
+        g.TexParameteri(out.target_, gles::kTextureMagFilter, static_cast<gles::GLint>(gles::kLinear));
+        detail::apply_swizzle(out.target_, d.swizzle);
+      }
+    }
+    out.desc_ = std::move(d);
+    return out;
+  }
+
+  [[nodiscard]] RenderTarget create_render_target(RenderTargetDesc d, RenderTarget *reuse = nullptr) {
+    auto &g = gles::gl();
+    RenderTarget rt;
+    const std::uint32_t samples = detail::clamp_samples(d.samples);
+    const bool msaa = samples > 1;
+    const bool depth = d.depth_format != PixelFormat::Undefined;
+    rt.effective_samples_ = samples;
+    rt.use_ext_msaa_ = msaa && gles::caps().multisampled_render_to_texture;
+    rt.color_ = create_texture({.extent = d.extent, .format = d.color_format,
+                                .usage = d.color_usage | TextureUsage::Sampled | TextureUsage::ColorAttachment,
+                                .view_format = d.sampled_format, .debug_name = d.debug_name + " Color"});
+
+    g.GenFramebuffers(1, &rt.fbo_);
+    g.BindFramebuffer(gles::kFramebuffer, rt.fbo_);
+    if (rt.use_ext_msaa_) {
+      g.FramebufferTexture2DMultisampleEXT(gles::kFramebuffer, gles::kColorAttachment0, gles::kTexture2d,
+                                           rt.color_.tex_, 0, static_cast<gles::GLsizei>(samples));
+    } else if (msaa) {
+      const auto cfmt = detail::to_gl(d.color_format);
+      g.GenRenderbuffers(1, &rt.msaa_color_rbo_);
+      g.BindRenderbuffer(gles::kRenderbuffer, rt.msaa_color_rbo_);
+      g.RenderbufferStorageMultisample(gles::kRenderbuffer, static_cast<gles::GLsizei>(samples), cfmt.internal,
+                                       static_cast<gles::GLsizei>(d.extent.width),
+                                       static_cast<gles::GLsizei>(d.extent.height));
+      g.FramebufferRenderbuffer(gles::kFramebuffer, gles::kColorAttachment0, gles::kRenderbuffer, rt.msaa_color_rbo_);
+      g.GenFramebuffers(1, &rt.resolve_fbo_);
+      g.BindFramebuffer(gles::kFramebuffer, rt.resolve_fbo_);
+      g.FramebufferTexture2D(gles::kFramebuffer, gles::kColorAttachment0, gles::kTexture2d, rt.color_.tex_, 0);
+      g.BindFramebuffer(gles::kFramebuffer, rt.fbo_);
+    } else {
+      g.FramebufferTexture2D(gles::kFramebuffer, gles::kColorAttachment0, gles::kTexture2d, rt.color_.tex_, 0);
+    }
+    const gles::GLenum status = g.CheckFramebufferStatus(gles::kFramebuffer);
+    if (status != gles::kFramebufferComplete) {
+      spdlog::error("rhi(GLES32): incomplete framebuffer '{}' (status=0x{:x})", d.debug_name, status);
+      throw std::runtime_error("rhi(GLES32): incomplete framebuffer '" + d.debug_name + "'");
+    }
+    g.BindFramebuffer(gles::kFramebuffer, 0);
+    gles::set_object_label(gles::kObjectFramebuffer, rt.fbo_, d.debug_name);
+
+    rt.pass_id_ = (reuse && reuse->pass_id_) ? reuse->pass_id_ : PassRef::next_id();
+    if (depth) rt.depth_pass_id_ = (reuse && reuse->depth_pass_id_) ? reuse->depth_pass_id_ : PassRef::next_id();
+    rt.desc_ = std::move(d);
+    if (depth && !rt.desc_.depth_on_demand) ensure_depth(rt);
+    return rt;
+  }
+
+  void ensure_depth(RenderTarget &rt) {
+    const auto &d = rt.desc_;
+    if (d.depth_format == PixelFormat::Undefined) throw std::logic_error("rhi: render target has no depth format");
+    if (rt.depth_fbo_) return;
+    auto &g = gles::gl();
+    const auto dfmt = detail::to_gl(d.depth_format);
+    const gles::GLenum attach = d.depth_format == PixelFormat::D24S8 ? gles::kDepthStencilAttachment : gles::kDepthAttachment;
+    g.GenRenderbuffers(1, &rt.depth_rbo_);
+    g.BindRenderbuffer(gles::kRenderbuffer, rt.depth_rbo_);
+    if (rt.use_ext_msaa_) {
+      g.RenderbufferStorageMultisampleEXT(gles::kRenderbuffer, static_cast<gles::GLsizei>(rt.effective_samples_),
+                                          dfmt.internal, static_cast<gles::GLsizei>(d.extent.width),
+                                          static_cast<gles::GLsizei>(d.extent.height));
+    } else if (rt.effective_samples_ > 1) {
+      g.RenderbufferStorageMultisample(gles::kRenderbuffer, static_cast<gles::GLsizei>(rt.effective_samples_),
+                                       dfmt.internal, static_cast<gles::GLsizei>(d.extent.width),
+                                       static_cast<gles::GLsizei>(d.extent.height));
+    } else {
+      g.RenderbufferStorage(gles::kRenderbuffer, dfmt.internal, static_cast<gles::GLsizei>(d.extent.width),
+                            static_cast<gles::GLsizei>(d.extent.height));
+    }
+    g.GenFramebuffers(1, &rt.depth_fbo_);
+    g.BindFramebuffer(gles::kFramebuffer, rt.depth_fbo_);
+    if (rt.use_ext_msaa_) {
+      g.FramebufferTexture2DMultisampleEXT(gles::kFramebuffer, gles::kColorAttachment0, gles::kTexture2d,
+                                           rt.color_.tex_, 0, static_cast<gles::GLsizei>(rt.effective_samples_));
+    } else if (rt.effective_samples_ > 1) {
+      g.FramebufferRenderbuffer(gles::kFramebuffer, gles::kColorAttachment0, gles::kRenderbuffer, rt.msaa_color_rbo_);
+    } else {
+      g.FramebufferTexture2D(gles::kFramebuffer, gles::kColorAttachment0, gles::kTexture2d, rt.color_.tex_, 0);
+    }
+    g.FramebufferRenderbuffer(gles::kFramebuffer, attach, gles::kRenderbuffer, rt.depth_rbo_);
+    const gles::GLenum status = g.CheckFramebufferStatus(gles::kFramebuffer);
+    g.BindFramebuffer(gles::kFramebuffer, 0);
+    if (status != gles::kFramebufferComplete)
+      throw std::runtime_error("rhi(GLES32): incomplete depth framebuffer '" + d.debug_name + "'");
+  }
+
+  [[nodiscard]] PresentTarget create_present_target(Extent2D extent, PresentTargetDesc desc,
+                                                    PresentTarget *reuse = nullptr) {
+    PresentTarget out;
+    out.desc_ = std::move(desc);
+    out.target_ = create_render_target({
+        .extent = extent,
+        .color_format = PixelFormat::RGBA8Srgb,
+        .samples = out.desc_.samples,
+        .color_load = LoadOp::Clear,
+        .debug_name = out.desc_.debug_name + " Present",
+    }, reuse ? &reuse->target_ : nullptr);
+    return out;
+  }
+
+  [[nodiscard]] Pipeline create_pipeline(PipelineDesc d) {
+    auto &g = gles::gl();
+    Pipeline p;
+    const gles::GLuint vs = detail::compile_shader(gles::kVertexShader, d.vertex.glsl, d.debug_name + " (vert)");
+    gles::GLuint fs = 0;
+    try {
+      fs = detail::compile_shader(gles::kFragmentShader, d.fragment.glsl, d.debug_name + " (frag)");
+    } catch (...) {
+      g.DeleteShader(vs);
+      throw;
+    }
+    p.program_ = g.CreateProgram();
+    g.AttachShader(p.program_, vs);
+    g.AttachShader(p.program_, fs);
+    g.LinkProgram(p.program_);
+    g.DetachShader(p.program_, vs);
+    g.DetachShader(p.program_, fs);
+    g.DeleteShader(vs);
+    g.DeleteShader(fs);
+
+    gles::GLint linked = 0;
+    g.GetProgramiv(p.program_, gles::kLinkStatus, &linked);
+    if (!linked) {
+      gles::GLint log_len = 0;
+      g.GetProgramiv(p.program_, gles::kInfoLogLength, &log_len);
+      std::string log(static_cast<std::size_t>(std::max(1, log_len)), '\0');
+      g.GetProgramInfoLog(p.program_, log_len, nullptr, log.data());
+      p.reset();
+      throw std::runtime_error("rhi(GLES32): program link failed for '" + d.debug_name + "': " + log);
+    }
+    gles::set_object_label(gles::kObjectProgram, p.program_, d.debug_name);
+
+    // Bind push-constant uniform block(s) to kPushConstantBinding.
+    std::vector<std::string> push_blocks;
+    detail::collect_push_blocks(d.vertex.glsl, push_blocks);
+    detail::collect_push_blocks(d.fragment.glsl, push_blocks);
+    for (const auto &block_name : push_blocks) {
+      const gles::GLuint idx = g.GetUniformBlockIndex(p.program_, block_name.c_str());
+      if (idx != gles::kInvalidIndex) g.UniformBlockBinding(p.program_, idx, kPushConstantBinding);
+    }
+    p.base_instance_loc_ = g.GetUniformLocation(p.program_, "SPIRV_Cross_BaseInstance");
+
+    // Pre-configure VAO with GLES 3.1+ separate vertex format.
+    g.GenVertexArrays(1, &p.vao_);
+    g.BindVertexArray(p.vao_);
+    for (const auto &b : d.vertex_bindings) {
+      if (b.binding >= p.binding_strides_.size()) throw std::out_of_range("rhi(GLES32): vertex binding out of range");
+      p.binding_strides_[b.binding] = b.stride;
+      p.binding_per_instance_[b.binding] = b.per_instance;
+      p.binding_mask_ |= (1u << b.binding);
+      g.VertexBindingDivisor(b.binding, b.per_instance ? 1u : 0u);
+    }
+    for (const auto &a : d.vertex_attributes) {
+      const auto vf = detail::to_gl(a.format);
+      g.EnableVertexAttribArray(a.location);
+      if (vf.integer) g.VertexAttribIFormat(a.location, vf.count, vf.type, a.offset);
+      else g.VertexAttribFormat(a.location, vf.count, vf.type, vf.normalized ? gles::kTrue : gles::kFalse, a.offset);
+      g.VertexAttribBinding(a.location, a.binding);
+    }
+    g.BindVertexArray(0);
+
+    p.desc_ = std::move(d);
+    p.desc_.vertex.glsl = {};
+    p.desc_.fragment.glsl = {};
+    return p;
+  }
+
+private:
+  struct Bound {
+    gles::GLuint buffer{0};
+    std::size_t offset{0};
+    std::size_t range{0};
+    gles::GLuint tex{0};
+    gles::GLenum target{gles::kTexture2d};
+    gles::GLuint sampler{0};
+    bool operator==(const Bound &) const = default;
+  };
+  struct BoundVbo {
+    gles::GLuint buffer{0};
+    std::size_t offset{0};
+  };
+  struct CommandState {
+    PassRef pass{};
+    RenderTarget *active_target{nullptr};
+    PresentTarget *active_present{nullptr};
+    PresentTarget *last_present{nullptr};
+    bool active_with_depth{false};
+    Extent2D extent{};
+    Pipeline *pipeline{nullptr};
+    bool pipeline_dirty{true};
+    std::array<Bound, CommandList::kMaxBindings> bound{};
+    bool bindings_dirty{true};
+    std::array<BoundVbo, 8> vbos{};
+    bool vbos_dirty{true};
+    gles::GLuint ibo{0};
+    IndexType index_type{IndexType::UInt32};
+    std::size_t ibo_offset{0};
+    bool ibo_dirty{true};
+    std::array<std::byte, kPushConstantCapacity> push_data{};
+    std::uint32_t push_end{0};
+    bool push_dirty{false};
+    std::uint32_t last_first_instance{0};
+  };
+
+  struct TransientSlice {
+    gles::GLuint buffer{0};
+    std::size_t offset{0};
+  };
+  TransientSlice alloc_transient(const void *data, std::size_t size) {
+    if (size > kTransientChunkSize) throw std::length_error("rhi(GLES32): transient upload exceeds chunk size");
+    auto &g = gles::gl();
+    std::size_t offset = (transient_used_ + ubo_align_ - 1) / ubo_align_ * ubo_align_;
+    if (offset + size > kTransientChunkSize) {
+      ++transient_chunk_idx_;
+      if (transient_chunk_idx_ > extra_transient_bufs_.size()) {
+        gles::GLuint buf = 0;
+        g.GenBuffers(1, &buf);
+        g.BindBuffer(gles::kCopyWriteBuffer, buf);
+        g.BufferData(gles::kCopyWriteBuffer, static_cast<gles::GLsizeiptr>(kTransientChunkSize), nullptr, gles::kStreamDraw);
+        extra_transient_bufs_.push_back(buf);
+      } else {
+        g.BindBuffer(gles::kCopyWriteBuffer, extra_transient_bufs_[transient_chunk_idx_ - 1]);
+        g.BufferData(gles::kCopyWriteBuffer, static_cast<gles::GLsizeiptr>(kTransientChunkSize), nullptr, gles::kStreamDraw);
+      }
+      offset = 0;
+    }
+    const gles::GLuint buf = transient_chunk_idx_ == 0 ? transient_buf_ : extra_transient_bufs_[transient_chunk_idx_ - 1];
+    g.BindBuffer(gles::kCopyWriteBuffer, buf);
+    g.BufferSubData(gles::kCopyWriteBuffer, static_cast<gles::GLintptr>(offset), static_cast<gles::GLsizeiptr>(size), data);
+    transient_used_ = offset + size;
+    return {buf, offset};
+  }
+
+  gles::GLuint push_ubo_{0};
+  gles::GLuint transient_buf_{0};
+  std::vector<gles::GLuint> extra_transient_bufs_{};
+  std::size_t transient_used_{0};
+  std::size_t transient_chunk_idx_{0};
+  gles::GLuint scratch_fbo_{0};
+  std::size_t ubo_align_{256};
+  CommandState state_{};
+  friend class CommandList;
+};
+
+PassRef CommandList::pass() const noexcept { return device_->state_.pass; }
+Extent2D CommandList::extent() const noexcept { return device_->state_.extent; }
+PresentTarget *CommandList::last_present() const noexcept { return device_->state_.last_present; }
+
+void CommandList::begin_pass(PresentTarget &target, std::uint32_t /*image*/, ClearValue clear) {
+  device_->state_.active_present = &target;
+  begin_pass(target.target_, std::span<const ClearValue>(&clear, 1), false);
+}
+
+void CommandList::begin_pass(RenderTarget &target, std::span<const ClearValue> clears, bool with_depth) {
+  auto &s = device_->state_;
+  if (s.pass) throw std::logic_error("rhi::CommandList::begin_pass while a pass is active");
+  const bool depth = with_depth && target.depth_pass_id_ != 0;
+  if (depth && !target.depth_fbo_)
+    throw std::logic_error("rhi: depth pass of '" + target.desc_.debug_name + "' begun before ensure_depth()");
+  auto &g = gles::gl();
+  const gles::GLuint fbo = depth ? target.depth_fbo_ : target.fbo_;
+  g.BindFramebuffer(gles::kFramebuffer, fbo);
+  const gles::GLenum draw_buf = gles::kColorAttachment0;
+  g.DrawBuffers(1, &draw_buf);
+
+  gles::GLbitfield mask = 0;
+  if (target.desc_.color_load == LoadOp::Clear) {
+    const auto c = clears.empty() ? ClearValue{} : clears[0];
+    g.ClearColor(c.color.f32[0], c.color.f32[1], c.color.f32[2], c.color.f32[3]);
+    mask |= gles::kColorBufferBit;
+  }
+  if (depth && target.desc_.depth_load == LoadOp::Clear) {
+    const auto d = clears.size() > 1 ? clears[1] : ClearValue::depth_stencil();
+    g.ClearDepthf(d.depth_value);
+    g.ClearStencil(static_cast<gles::GLint>(d.stencil_value));
+    mask |= gles::kDepthBufferBit;
+    if (target.desc_.depth_format == PixelFormat::D24S8) mask |= gles::kStencilBufferBit;
+  }
+  if (mask != 0) {
+    // Vulkan render-pass clears ignore scissor, color mask and depth mask.
+    g.Disable(gles::kScissorTest);
+    g.ColorMask(gles::kTrue, gles::kTrue, gles::kTrue, gles::kTrue);
+    g.DepthMask(gles::kTrue);
+    g.Clear(mask);
+  }
+
+  s.active_target = &target;
+  s.active_with_depth = depth;
+  s.pass = depth ? target.depth_pass() : target.color_pass();
+  s.extent = target.desc_.extent;
+  s.pipeline = nullptr;
+  s.pipeline_dirty = true;
+  s.bindings_dirty = true;
+  s.vbos_dirty = true;
+  s.ibo_dirty = true;
+  set_viewport_scissor(s.extent);
+}
+
+void CommandList::end_pass() {
+  auto &s = device_->state_;
+  if (!s.pass) throw std::logic_error("rhi::CommandList::end_pass without an active pass");
+  auto &g = gles::gl();
+  if (s.active_target) {
+    auto &rt = *s.active_target;
+    const gles::GLuint active_fbo = s.active_with_depth ? rt.depth_fbo_ : rt.fbo_;
+    if (!rt.use_ext_msaa_ && rt.effective_samples_ > 1 && rt.resolve_fbo_) {
+      g.Disable(gles::kScissorTest);
+      g.BindFramebuffer(gles::kReadFramebuffer, active_fbo);
+      g.BindFramebuffer(gles::kDrawFramebuffer, rt.resolve_fbo_);
+      g.BlitFramebuffer(0, 0, static_cast<gles::GLint>(rt.desc_.extent.width),
+                        static_cast<gles::GLint>(rt.desc_.extent.height), 0, 0,
+                        static_cast<gles::GLint>(rt.desc_.extent.width),
+                        static_cast<gles::GLint>(rt.desc_.extent.height), gles::kColorBufferBit, gles::kNearest);
+      gles::GLenum inv[2]{gles::kColorAttachment0,
+                          rt.desc_.depth_format == PixelFormat::D24S8 ? gles::kDepthStencilAttachment : gles::kDepthAttachment};
+      g.InvalidateFramebuffer(gles::kReadFramebuffer, s.active_with_depth ? 2 : 1, inv);
+    } else if (s.active_with_depth) {
+      const gles::GLenum inv =
+          rt.desc_.depth_format == PixelFormat::D24S8 ? gles::kDepthStencilAttachment : gles::kDepthAttachment;
+      g.InvalidateFramebuffer(gles::kFramebuffer, 1, &inv);
+    }
+    if (rt.color_.alias_tex_) {
+      g.CopyImageSubData(rt.color_.tex_, gles::kTexture2d, 0, 0, 0, 0,
+                         rt.color_.alias_tex_, gles::kTexture2d, 0, 0, 0, 0,
+                         static_cast<gles::GLsizei>(rt.desc_.extent.width),
+                         static_cast<gles::GLsizei>(rt.desc_.extent.height), 1);
+    }
+  }
+  g.BindFramebuffer(gles::kFramebuffer, 0);
+  if (s.active_present) s.last_present = s.active_present;
+  s.active_present = nullptr;
+  s.active_target = nullptr;
+  s.active_with_depth = false;
+  s.pass = {};
+  s.pipeline = nullptr;
+}
+
+void CommandList::bind_pipeline(Pipeline &pipeline) {
+  auto &s = device_->state_;
+  if (s.pipeline == &pipeline) return;
+  s.pipeline = &pipeline;
+  s.pipeline_dirty = true;
+  s.bindings_dirty = true;
+  s.vbos_dirty = true;
+  s.ibo_dirty = true;
+}
+
+void CommandList::push_constants(const void *data, std::uint32_t size, std::uint32_t offset) {
+  auto &s = device_->state_;
+  if (!s.pipeline) throw std::logic_error("rhi::CommandList::push_constants before bind_pipeline");
+  if (offset + size > kPushConstantCapacity)
+    throw std::out_of_range("rhi(GLES32): push constants exceed buffer capacity");
+  std::memcpy(s.push_data.data() + offset, data, size);
+  s.push_end = std::max<std::uint32_t>(s.push_end, offset + size);
+  s.push_dirty = true;
+}
+
+void CommandList::bind_uniform(std::uint32_t binding, const Buffer &buffer, std::size_t offset, std::size_t range) {
+  if (binding >= kMaxBindings) throw std::out_of_range("rhi: binding index exceeds kMaxBindings");
+  buffer.sync_if_dirty();
+  auto &s = device_->state_;
+  const Device::Bound b{.buffer = buffer.gl_buf_, .offset = offset, .range = range ? range : buffer.size_ - offset};
+  if (s.bound[binding] == b) return;
+  s.bound[binding] = b;
+  s.bindings_dirty = true;
+}
+
+void CommandList::bind_texture(std::uint32_t binding, TextureRef texture, const Sampler &sampler) {
+  if (!texture) throw std::invalid_argument("rhi: bind_texture with an empty TextureRef");
+  if (binding >= kMaxBindings) throw std::out_of_range("rhi: binding index exceeds kMaxBindings");
+  auto &s = device_->state_;
+  const Device::Bound b{.tex = texture.tex_, .target = texture.target_, .sampler = sampler.sampler_};
+  if (s.bound[binding] == b) return;
+  s.bound[binding] = b;
+  s.bindings_dirty = true;
+}
+
+void CommandList::bind_vertex_buffer(std::uint32_t slot, const Buffer &buffer, std::size_t offset) {
+  auto &s = device_->state_;
+  if (slot >= s.vbos.size()) throw std::out_of_range("rhi: vertex slot out of range");
+  buffer.sync_if_dirty();
+  s.vbos[slot] = {buffer.gl_buf_, offset};
+  s.vbos_dirty = true;
+}
+
+void CommandList::bind_index_buffer(const Buffer &buffer, IndexType type, std::size_t offset) {
+  auto &s = device_->state_;
+  buffer.sync_if_dirty();
+  s.ibo = buffer.gl_buf_;
+  s.index_type = type;
+  s.ibo_offset = offset;
+  s.ibo_dirty = true;
+}
+
+void CommandList::bind_vertex_data(std::uint32_t slot, const void *data, std::size_t size) {
+  auto &s = device_->state_;
+  if (slot >= s.vbos.size()) throw std::out_of_range("rhi: vertex slot out of range");
+  const auto slice = device_->alloc_transient(data, size);
+  s.vbos[slot] = {slice.buffer, slice.offset};
+  s.vbos_dirty = true;
+}
+
+void CommandList::bind_uniform_data(std::uint32_t binding, const void *data, std::size_t size) {
+  if (binding >= kMaxBindings) throw std::out_of_range("rhi: binding index exceeds kMaxBindings");
+  const auto slice = device_->alloc_transient(data, size);
+  auto &s = device_->state_;
+  const Device::Bound b{.buffer = slice.buffer, .offset = slice.offset, .range = size};
+  if (s.bound[binding] == b) return;
+  s.bound[binding] = b;
+  s.bindings_dirty = true;
+}
+
+void CommandList::draw(std::uint32_t vertices, std::uint32_t instances, std::uint32_t first_vertex,
+                       std::uint32_t first_instance) {
+  flush("draw", first_instance);
+  auto &g = gles::gl();
+  const auto mode = detail::to_gl(device_->state_.pipeline->desc_.topology);
+  if (instances <= 1) g.DrawArrays(mode, static_cast<gles::GLint>(first_vertex), static_cast<gles::GLsizei>(vertices));
+  else g.DrawArraysInstanced(mode, static_cast<gles::GLint>(first_vertex), static_cast<gles::GLsizei>(vertices),
+                             static_cast<gles::GLsizei>(instances));
+}
+
+void CommandList::draw_indexed(std::uint32_t indices, std::uint32_t instances, std::uint32_t first_index,
+                               std::int32_t vertex_offset, std::uint32_t first_instance) {
+  flush("draw_indexed", first_instance);
+  auto &g = gles::gl();
+  auto &s = device_->state_;
+  const auto mode = detail::to_gl(s.pipeline->desc_.topology);
+  const gles::GLenum itype = s.index_type == IndexType::UInt16 ? gles::kUnsignedShort : gles::kUnsignedInt;
+  const std::size_t isize = s.index_type == IndexType::UInt16 ? 2u : 4u;
+  const auto *ptr = reinterpret_cast<const void *>(s.ibo_offset + static_cast<std::size_t>(first_index) * isize);
+  if (instances <= 1) {
+    if (vertex_offset == 0) g.DrawElements(mode, static_cast<gles::GLsizei>(indices), itype, ptr);
+    else g.DrawElementsBaseVertex(mode, static_cast<gles::GLsizei>(indices), itype, ptr, vertex_offset);
+  } else {
+    if (vertex_offset == 0)
+      g.DrawElementsInstanced(mode, static_cast<gles::GLsizei>(indices), itype, ptr, static_cast<gles::GLsizei>(instances));
+    else
+      g.DrawElementsInstancedBaseVertex(mode, static_cast<gles::GLsizei>(indices), itype, ptr,
+                                        static_cast<gles::GLsizei>(instances), vertex_offset);
+  }
+}
+
+void CommandList::flush(const char *what, std::uint32_t first_instance) {
+  auto &s = device_->state_;
+  if (!s.pipeline) throw std::logic_error(std::string("rhi::CommandList::") + what + " before bind_pipeline");
+  auto &g = gles::gl();
+  const auto &d = s.pipeline->desc_;
+
+  if (s.pipeline_dirty) {
+    g.UseProgram(s.pipeline->program_);
+    g.BindVertexArray(s.pipeline->vao_);
+
+    const auto &b = d.blend;
+    if (b.enable) {
+      g.Enable(gles::kBlend);
+      g.BlendFuncSeparate(detail::to_gl(b.src_color), detail::to_gl(b.dst_color),
+                          detail::to_gl(b.src_alpha), detail::to_gl(b.dst_alpha));
+      g.BlendEquationSeparate(detail::to_gl(b.color_op), detail::to_gl(b.alpha_op));
+    } else {
+      g.Disable(gles::kBlend);
+    }
+    g.ColorMask(b.write_mask.has(ColorWrite::R) ? gles::kTrue : gles::kFalse,
+                b.write_mask.has(ColorWrite::G) ? gles::kTrue : gles::kFalse,
+                b.write_mask.has(ColorWrite::B) ? gles::kTrue : gles::kFalse,
+                b.write_mask.has(ColorWrite::A) ? gles::kTrue : gles::kFalse);
+
+    if (d.cull == CullMode::None) {
+      g.Disable(gles::kCullFace);
+    } else {
+      g.Enable(gles::kCullFace);
+      g.CullFace(d.cull == CullMode::Front ? gles::kFront : gles::kBack);
+      g.FrontFace(d.front_face == FrontFace::CounterClockwise ? gles::kCw : gles::kCcw);
+    }
+
+    if (d.depth_test) {
+      g.Enable(gles::kDepthTest);
+      g.DepthFunc(detail::to_gl(d.depth_compare));
+    } else {
+      g.Disable(gles::kDepthTest);
+    }
+    g.DepthMask(d.depth_write ? gles::kTrue : gles::kFalse);
+
+    if (d.primitive_restart) g.Enable(gles::kPrimitiveRestartFixedIndex);
+    else g.Disable(gles::kPrimitiveRestartFixedIndex);
+
+    s.pipeline_dirty = false;
+  }
+
+  if (s.pipeline->base_instance_loc_ >= 0) {
+    g.Uniform1i(s.pipeline->base_instance_loc_, static_cast<gles::GLint>(first_instance));
+  }
+
+  if (s.vbos_dirty || first_instance != s.last_first_instance) {
+    for (std::uint32_t slot = 0; slot < s.vbos.size(); ++slot) {
+      if (!(s.pipeline->binding_mask_ & (1u << slot))) continue;
+      const std::uint32_t stride = s.pipeline->binding_strides_[slot];
+      std::size_t off = s.vbos[slot].offset;
+      if (s.pipeline->binding_per_instance_[slot] && first_instance != 0)
+        off += static_cast<std::size_t>(first_instance) * stride;
+      g.BindVertexBuffer(slot, s.vbos[slot].buffer, static_cast<gles::GLintptr>(off),
+                         static_cast<gles::GLsizei>(stride));
+    }
+    s.vbos_dirty = false;
+    s.last_first_instance = first_instance;
+  }
+
+  if (s.ibo_dirty) {
+    if (s.ibo) g.BindBuffer(gles::kElementArrayBuffer, s.ibo);
+    s.ibo_dirty = false;
+  }
+
+  if (d.push_constant_size > 0 && s.push_dirty) {
+    const std::size_t bytes = std::max<std::size_t>(s.push_end, d.push_constant_size);
+    g.BindBuffer(gles::kUniformBuffer, device_->push_ubo_);
+    g.BufferSubData(gles::kUniformBuffer, 0, static_cast<gles::GLsizeiptr>(bytes), s.push_data.data());
+    g.BindBufferRange(gles::kUniformBuffer, kPushConstantBinding, device_->push_ubo_, 0,
+                      static_cast<gles::GLsizeiptr>(kPushConstantCapacity));
+    s.push_dirty = false;
+  }
+
+  if (s.bindings_dirty) {
+    for (const auto &b : d.bindings) {
+      const auto &bound = s.bound[b.binding];
+      if (b.type == BindingType::Texture) {
+        if (!bound.tex)
+          throw std::logic_error("rhi(GLES32): '" + d.debug_name + "' binding " + std::to_string(b.binding) + " has no texture");
+        g.ActiveTexture(gles::kTexture0 + b.binding);
+        g.BindTexture(bound.target, bound.tex);
+        g.BindSampler(b.binding, bound.sampler);
+      } else {
+        if (!bound.buffer)
+          throw std::logic_error("rhi(GLES32): '" + d.debug_name + "' binding " + std::to_string(b.binding) + " has no buffer");
+        const gles::GLenum target = b.type == BindingType::StorageBuffer ? gles::kShaderStorageBuffer : gles::kUniformBuffer;
+        g.BindBufferRange(target, b.binding, bound.buffer, static_cast<gles::GLintptr>(bound.offset),
+                          static_cast<gles::GLsizeiptr>(bound.range));
+      }
+    }
+    s.bindings_dirty = false;
+  }
+}
+
+void CommandList::upload(Texture &tex, const Buffer &staging, std::span<const TextureUpload> regions,
+                         bool generate_mips) {
+  if (device_->state_.pass) throw std::logic_error("rhi::CommandList::upload inside a render pass");
+  if (regions.empty()) return;
+  auto &g = gles::gl();
+  const auto &d = tex.desc_;
+  const auto fmt = detail::to_gl(d.format);
+  const auto *base = static_cast<const std::byte *>(staging.mapped());
+  if (!base) throw std::logic_error("rhi(GLES32): upload staging buffer must be host-mapped");
+
+  g.ActiveTexture(gles::kTexture0 + 15);
+  g.BindTexture(tex.target_, tex.tex_);
+  g.PixelStorei(gles::kUnpackAlignment, 1);
+  for (const auto &r : regions) {
+    const std::uint32_t w = r.extent.width ? r.extent.width : std::max(1u, d.extent.width >> r.mip);
+    const std::uint32_t h = r.extent.height ? r.extent.height : std::max(1u, d.extent.height >> r.mip);
+    g.PixelStorei(gles::kUnpackRowLength, static_cast<gles::GLint>(r.row_pixels));
+    const gles::GLenum face_target = d.cube ? (gles::kTextureCubeMapPositiveX + r.layer) : gles::kTexture2d;
+    g.TexSubImage2D(face_target, static_cast<gles::GLint>(r.mip), r.offset.x, r.offset.y,
+                    static_cast<gles::GLsizei>(w), static_cast<gles::GLsizei>(h), fmt.format, fmt.type,
+                    base + r.buffer_offset);
+  }
+  g.PixelStorei(gles::kUnpackRowLength, 0);
+  if (generate_mips && d.mip_levels > 1) g.GenerateMipmap(tex.target_);
+  if (tex.alias_tex_) {
+    const std::uint32_t layers = d.cube ? 6u : 1u;
+    for (std::uint32_t mip = 0; mip < d.mip_levels; ++mip) {
+      g.CopyImageSubData(tex.tex_, tex.target_, static_cast<gles::GLint>(mip), 0, 0, 0,
+                         tex.alias_tex_, tex.target_, static_cast<gles::GLint>(mip), 0, 0, 0,
+                         static_cast<gles::GLsizei>(std::max(1u, d.extent.width >> mip)),
+                         static_cast<gles::GLsizei>(std::max(1u, d.extent.height >> mip)),
+                         static_cast<gles::GLsizei>(layers));
+    }
+  }
+}
+
+void CommandList::upload(auroreengine::texture &tex, const Buffer &staging) {
+  const TextureUpload whole{.extent = {static_cast<std::uint32_t>(tex.width), static_cast<std::uint32_t>(tex.height)}};
+  upload(tex, staging, std::span<const TextureUpload>(&whole, 1));
+}
+
+void CommandList::upload(auroreengine::texture &tex, const Buffer &staging, std::span<const TextureUpload> regions) {
+  if (device_->state_.pass) throw std::logic_error("rhi::CommandList::upload inside a render pass");
+  if (regions.empty()) return;
+  const gles::GLuint id = tex.ensure_gl_uploaded();
+  if (!id) throw std::logic_error("rhi(GLES32): upload to unsized engine texture");
+  const auto *base = static_cast<const std::byte *>(staging.mapped());
+  if (!base) throw std::logic_error("rhi(GLES32): upload staging buffer must be host-mapped");
+  auto &g = gles::gl();
+  g.ActiveTexture(gles::kTexture0 + 15);
+  g.BindTexture(gles::kTexture2d, id);
+  g.PixelStorei(gles::kUnpackAlignment, 1);
+  for (const auto &r : regions) {
+    const std::uint32_t w = r.extent.width ? r.extent.width : static_cast<std::uint32_t>(tex.width);
+    const std::uint32_t h = r.extent.height ? r.extent.height : static_cast<std::uint32_t>(tex.height);
+    g.PixelStorei(gles::kUnpackRowLength, static_cast<gles::GLint>(r.row_pixels));
+    g.TexSubImage2D(gles::kTexture2d, static_cast<gles::GLint>(r.mip), r.offset.x, r.offset.y,
+                    static_cast<gles::GLsizei>(w), static_cast<gles::GLsizei>(h), gles::kRgba, gles::kUnsignedByte,
+                    base + r.buffer_offset);
+  }
+  g.PixelStorei(gles::kUnpackRowLength, 0);
+  tex.loaded.store(true, std::memory_order_release);
+}
+
+void CommandList::copy(const RenderTarget &source, auroreengine::texture &tex) {
+  if (device_->state_.pass) throw std::logic_error("rhi::CommandList::copy inside a render pass");
+  const auto &from = source.color_;
+  if (!from || static_cast<int>(from.desc_.extent.width) != tex.width ||
+      static_cast<int>(from.desc_.extent.height) != tex.height)
+    throw std::invalid_argument("rhi::CommandList::copy needs a source the texture's size");
+  const gles::GLuint dst_id = tex.ensure_gl_uploaded();
+  auto &g = gles::gl();
+  g.CopyImageSubData(from.tex_, gles::kTexture2d, 0, 0, 0, 0, dst_id, gles::kTexture2d, 0, 0, 0, 0,
+                     static_cast<gles::GLsizei>(from.desc_.extent.width),
+                     static_cast<gles::GLsizei>(from.desc_.extent.height), 1);
+  tex.loaded.store(true, std::memory_order_release);
+}
+
+void CommandList::read_back(const Texture &tex, Buffer &destination) {
+  if (device_->state_.pass) throw std::logic_error("rhi::CommandList::read_back inside a render pass");
+  auto *dst = destination.mapped();
+  if (!dst) throw std::logic_error("rhi(GLES32): read_back destination must be host-mapped");
+  auto &g = gles::gl();
+  const auto fmt = detail::to_gl(tex.desc_.format);
+  g.BindFramebuffer(gles::kReadFramebuffer, device_->scratch_fbo_);
+  g.FramebufferTexture2D(gles::kReadFramebuffer, gles::kColorAttachment0, gles::kTexture2d, tex.tex_, 0);
+  g.ReadBuffer(gles::kColorAttachment0);
+  g.PixelStorei(gles::kPackAlignment, 1);
+  g.PixelStorei(gles::kPackRowLength, 0);
+  g.ReadPixels(0, 0, static_cast<gles::GLsizei>(tex.desc_.extent.width),
+               static_cast<gles::GLsizei>(tex.desc_.extent.height), fmt.format, fmt.type, dst);
+  g.BindFramebuffer(gles::kReadFramebuffer, 0);
+}
+
+void CommandList::read_back(const auroreengine::texture &tex, Buffer &destination) {
+  if (device_->state_.pass) throw std::logic_error("rhi::CommandList::read_back inside a render pass");
+  if (!tex.loaded.load(std::memory_order_acquire)) throw std::logic_error("rhi::CommandList::read_back of an unloaded texture");
+  auto *dst = destination.mapped();
+  if (!dst) throw std::logic_error("rhi(GLES32): read_back destination must be host-mapped");
+  const gles::GLuint id = tex.ensure_gl_uploaded();
+  auto &g = gles::gl();
+  g.BindFramebuffer(gles::kReadFramebuffer, device_->scratch_fbo_);
+  g.FramebufferTexture2D(gles::kReadFramebuffer, gles::kColorAttachment0, gles::kTexture2d, id, 0);
+  g.ReadBuffer(gles::kColorAttachment0);
+  g.PixelStorei(gles::kPackAlignment, 1);
+  g.PixelStorei(gles::kPackRowLength, 0);
+  g.ReadPixels(0, 0, tex.width, tex.height, gles::kRgba, gles::kUnsignedByte, dst);
+  g.BindFramebuffer(gles::kReadFramebuffer, 0);
+}
+
+export TextureRef texture_ref(const auroreengine::texture &t) {
+  const gles::GLuint id = t.ensure_gl_uploaded();
+  return TextureRef(id, gles::kTexture2d, t.pixel_format(),
+                    Extent2D{static_cast<std::uint32_t>(t.width), static_cast<std::uint32_t>(t.height)});
+}
+
+#endif // AUROREENGINE_BACKEND_GLES32
 
 } // namespace auroreengine::rhi

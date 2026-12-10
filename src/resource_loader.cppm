@@ -32,8 +32,10 @@ import :model;
 import :utils;
 
 import spdlog;
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
 import vma;
+#endif
 
 namespace auroreengine {
 
@@ -73,7 +75,11 @@ struct LoadTask
 {
     LoadType type;
     std::variant<std::filesystem::path, LoaderFunction, LoadDataView> src;
+#if !defined(AUROREENGINE_BACKEND_GLES32)
     std::variant<texture*, abstract_model*, vk::Image, vk::Buffer> dst;
+#else
+    std::variant<texture*, abstract_model*> dst;
+#endif
     std::promise<void> promise;
 
     std::shared_ptr<std::atomic<loading_state>> state = {};
@@ -85,6 +91,7 @@ struct LoadTask
     std::string source_name() const;
 };
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 bool load_model(
     int index, LoadTask& task,
     vk::Device device, vma::Allocator allocator, vma::Allocation allocation,
@@ -96,10 +103,14 @@ bool load_texture(
     vk::CommandBuffer commandBuffer,
     uint8_t* decodeBuffer, size_t stagingSize, vk::Buffer stagingBuffer,
     std::shared_ptr<void>& stagingOwner);
+#else
+bool load_texture_gles(int index, LoadTask& task, std::mutex& lock, std::uint32_t max_texture_size);
+#endif
 
 export class resource_loader
 {
     public:
+#if !defined(AUROREENGINE_BACKEND_GLES32)
         resource_loader(vk::Device device, vma::Allocator allocator,
             uint32_t transferFamily, uint32_t graphicsFamily,
             std::vector<vk::Queue> queues,
@@ -112,6 +123,14 @@ export class resource_loader
                 index++;
             }
         }
+#else
+        explicit resource_loader(std::uint32_t maxTextureSize = 4096, unsigned int workerCount = 2)
+            : maxTextureSize(std::max<std::uint32_t>(maxTextureSize, 64))
+        {
+            for(unsigned int i = 0; i < std::max(1u, workerCount); ++i)
+                threads.emplace_back(&resource_loader::loadThreadGles, this, static_cast<int>(i));
+        }
+#endif
 
         ~resource_loader() {
             {
@@ -246,6 +265,7 @@ export class resource_loader
         // Empty sampled texture for loadTexture(), or a sized one for direct
         // uploads. Colour images are sRGB; data images (normal maps, masks)
         // stay linear.
+#if !defined(AUROREENGINE_BACKEND_GLES32)
         [[nodiscard]] texture make_texture(texture_encoding encoding = texture_encoding::srgb) const {
             return texture(device, allocator, vk::ImageUsageFlagBits::eSampled, format_of(encoding));
         }
@@ -275,6 +295,21 @@ export class resource_loader
 
         mutable std::mutex lock;
         std::recursive_mutex& queueLock;
+#else
+        [[nodiscard]] texture make_texture(texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(encoding);
+        }
+        [[nodiscard]] texture make_texture(int width, int height, texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(width, height, encoding);
+        }
+        [[nodiscard]] texture make_readable_texture(int width, int height, texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(width, height, encoding);
+        }
+        void wait_idle() { waitIdle(); }
+    private:
+        std::uint32_t maxTextureSize{4096};
+        mutable std::mutex lock;
+#endif
         std::uint32_t maxTextureEdge = 0;
         std::shared_ptr<const image_decoder> imageDecoder;
 
@@ -304,6 +339,7 @@ export class resource_loader
         std::size_t activeTasks{};
         bool quit = false;
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
         void loadThread(int index, vk::Queue queue) {
             vk::UniqueCommandPool pool;
             vk::UniqueCommandBuffer commandBuffer;
@@ -452,6 +488,53 @@ export class resource_loader
         }
 
         constexpr static vk::DeviceSize stagingSize = 1*1024*1024;
+#else
+        void loadThreadGles(int index) {
+            spdlog::info("[Resource Loader {}]: Started (GLES32)", index);
+            std::unique_lock<std::mutex> l(lock);
+            do {
+                cv.wait(l, [this]{ return !tasks.empty() || quit; });
+                if(!quit && !tasks.empty()) {
+                    auto task = std::move(tasks.front());
+                    tasks.pop();
+                    ++activeTasks;
+                    l.unlock();
+
+                    if(task.state->load() != loading_state::queued) {
+                        task.promise.set_value();
+                        l.lock();
+                        --activeTasks;
+                        if(tasks.empty() && activeTasks == 0) idleCv.notify_all();
+                        continue;
+                    }
+
+                    std::exception_ptr error;
+                    bool okay = false;
+                    try {
+                        if(task.type == LoadType::Texture) {
+                            okay = load_texture_gles(index, task, lock, maxTextureSize);
+                            if(okay && std::holds_alternative<texture*>(task.dst))
+                                std::get<texture*>(task.dst)->loaded.store(true, std::memory_order_release);
+                        }
+                    } catch(...) {
+                        error = std::current_exception();
+                    }
+                    if(!okay && !error)
+                        error = std::make_exception_ptr(std::runtime_error("Failed loading " + task.source_name()));
+
+                    task.state->store(loading_state::loaded, std::memory_order_release);
+                    task.state->notify_all();
+                    if(error) task.promise.set_exception(error);
+                    else task.promise.set_value();
+
+                    l.lock();
+                    --activeTasks;
+                    if(tasks.empty() && activeTasks == 0) idleCv.notify_all();
+                }
+            } while(!quit);
+            spdlog::info("[Resource Loader {}]: Quit", index);
+        }
+#endif
 };
 
 }

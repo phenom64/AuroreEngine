@@ -1,14 +1,18 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+    find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
+else()
+    find_package(Vulkan QUIET COMPONENTS glslangValidator)
+endif()
 
 if(DEFINED Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
     set(GLSLang_Validator "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}")
 elseif(TARGET Vulkan::glslangValidator)
     set(GLSLang_Validator Vulkan::glslangValidator)
 else()
-    find_program(GLSLang_Validator glslangValidator REQUIRED)
+    find_program(GLSLang_Validator glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" REQUIRED)
 endif()
 set(AUROREENGINE_GLSLANG_VALIDATOR "${GLSLang_Validator}" CACHE STRING "glslangValidator command used by auroreengine_add_shader" FORCE)
 
