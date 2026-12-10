@@ -60,4 +60,18 @@ function(${PROJECT_NAME}_add_shader TARGET SHADER)
         set_source_files_properties(${gles} PROPERTIES GENERATED TRUE HEADER_FILE_ONLY TRUE)
         target_sources(${TARGET} PRIVATE ${gles})
     endif()
+
+    set(blob ${CMAKE_CURRENT_BINARY_DIR}/${SHADER}.blob)
+    if(AUROREENGINE_BACKEND STREQUAL "GLES32")
+        set(blob_src ${gles})
+    else()
+        set(blob_src ${output})
+    endif()
+    add_custom_command(
+        OUTPUT ${blob}
+        COMMAND ${CMAKE_COMMAND} -E copy "${blob_src}" "${blob}"
+        DEPENDS ${blob_src}
+        VERBATIM)
+    set_source_files_properties(${blob} PROPERTIES GENERATED TRUE HEADER_FILE_ONLY TRUE)
+    target_sources(${TARGET} PRIVATE ${blob})
 endfunction(${PROJECT_NAME}_add_shader)

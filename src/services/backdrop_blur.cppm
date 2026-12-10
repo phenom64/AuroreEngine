@@ -12,7 +12,6 @@ module;
 export module auroreengine:backdrop_blur;
 
 import :rhi;
-import :utils;
 
 namespace auroreengine {
 
@@ -20,14 +19,12 @@ namespace backdrop_blur_detail {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
 constexpr char vert_bytes[] = {
-#embed "shaders/rhi_fullscreen.vert.spv"
+#embed "shaders/rhi_fullscreen.vert.blob"
 };
 constexpr char frag_bytes[] = {
-#embed "shaders/backdrop_blur.frag.spv"
+#embed "shaders/backdrop_blur.frag.blob"
 };
 #pragma clang diagnostic pop
-constexpr auto vert_spv = convert<std::to_array(vert_bytes), std::uint32_t>();
-constexpr auto frag_spv = convert<std::to_array(frag_bytes), std::uint32_t>();
 } // namespace backdrop_blur_detail
 
 // Full-frame backdrop blur as plain fragment passes (no compute, no storage
@@ -41,8 +38,8 @@ public:
   explicit backdrop_blur(rhi::Device &device) : device_(&device) {
     sampler_ = device.create_sampler(rhi::SamplerDesc::nearest_clamp());
     pipeline_ = device.create_pipeline({
-        .vertex = {.spirv = backdrop_blur_detail::vert_spv},
-        .fragment = {.spirv = backdrop_blur_detail::frag_spv},
+        .vertex = rhi::shader<std::to_array(backdrop_blur_detail::vert_bytes)>(),
+        .fragment = rhi::shader<std::to_array(backdrop_blur_detail::frag_bytes)>(),
         .bindings = {{.binding = 0, .type = rhi::BindingType::Texture, .stages = rhi::ShaderStage::Fragment}},
         .push_constant_size = sizeof(Push),
         .push_constant_stages = rhi::ShaderStage::Fragment,

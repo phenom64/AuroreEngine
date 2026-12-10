@@ -6,13 +6,10 @@
 module;
 
 #include <array>
-#include <cstdint>
 
 module auroreengine;
 
 import :rhi;
-import :utils;
-import vulkan_hpp;
 
 namespace auroreengine::shaders {
 
@@ -22,18 +19,15 @@ namespace font_renderer {
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Wc23-extensions"
     constexpr char vert_array[] = {
-    #embed "shaders/font_renderer.compat.vert.spv"
+    #embed "shaders/font_renderer.compat.vert.blob"
     };
     constexpr char frag_array[] = {
-    #embed "shaders/font_renderer.frag.spv"
+    #embed "shaders/font_renderer.frag.blob"
     };
     #pragma clang diagnostic pop
 
-    constexpr auto vert_shader = convert<std::to_array(vert_array), uint32_t>();
-    constexpr auto frag_shader = convert<std::to_array(frag_array), uint32_t>();
-
-    rhi::ShaderBlob vert() { return {.spirv = vert_shader}; }
-    rhi::ShaderBlob frag() { return {.spirv = frag_shader}; }
+    rhi::ShaderBlob vert() { return rhi::shader<std::to_array(vert_array)>(); }
+    rhi::ShaderBlob frag() { return rhi::shader<std::to_array(frag_array)>(); }
 }
 
 namespace image_renderer {
@@ -43,56 +37,46 @@ namespace image_renderer {
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Wc23-extensions"
     constexpr char vert_array[] = {
-    #embed "shaders/image_renderer.vert.spv"
+    #embed "shaders/image_renderer.vert.blob"
     };
     constexpr char frag_compat_array[] = {
-    #embed "shaders/image_renderer.compat.frag.spv"
+    #embed "shaders/image_renderer.compat.frag.blob"
     };
     constexpr char frag_glass_array[] = {
-    #embed "shaders/image_renderer.glass.frag.spv"
+    #embed "shaders/image_renderer.glass.frag.blob"
     };
     constexpr char triangles_vert_array[] = {
-    #embed "shaders/image_renderer.triangles.vert.spv"
+    #embed "shaders/image_renderer.triangles.vert.blob"
     };
     constexpr char triangles_batch_vert_array[] = {
-    #embed "shaders/image_renderer.triangles.batch.vert.spv"
+    #embed "shaders/image_renderer.triangles.batch.vert.blob"
     };
     constexpr char triangles_frag_compat_array[] = {
-    #embed "shaders/image_renderer.triangles.compat.frag.spv"
+    #embed "shaders/image_renderer.triangles.compat.frag.blob"
     };
     #pragma clang diagnostic pop
 
-    constexpr auto vert_shader = convert<std::to_array(vert_array), uint32_t>();
-    constexpr auto frag_compat_shader = convert<std::to_array(frag_compat_array), uint32_t>();
-    constexpr auto frag_glass_shader = convert<std::to_array(frag_glass_array), uint32_t>();
-    constexpr auto triangles_vert_shader = convert<std::to_array(triangles_vert_array), uint32_t>();
-    constexpr auto triangles_batch_vert_shader = convert<std::to_array(triangles_batch_vert_array), uint32_t>();
-    constexpr auto triangles_frag_compat_shader = convert<std::to_array(triangles_frag_compat_array), uint32_t>();
-
-    rhi::ShaderBlob vert() { return {.spirv = vert_shader}; }
-    rhi::ShaderBlob frag() { return {.spirv = frag_compat_shader}; }
-    rhi::ShaderBlob frag_glass() { return {.spirv = frag_glass_shader}; }
-    rhi::ShaderBlob triangles_vert() { return {.spirv = triangles_vert_shader}; }
-    rhi::ShaderBlob triangles_batch_vert() { return {.spirv = triangles_batch_vert_shader}; }
-    rhi::ShaderBlob triangles_frag() { return {.spirv = triangles_frag_compat_shader}; }
+    rhi::ShaderBlob vert() { return rhi::shader<std::to_array(vert_array)>(); }
+    rhi::ShaderBlob frag() { return rhi::shader<std::to_array(frag_compat_array)>(); }
+    rhi::ShaderBlob frag_glass() { return rhi::shader<std::to_array(frag_glass_array)>(); }
+    rhi::ShaderBlob triangles_vert() { return rhi::shader<std::to_array(triangles_vert_array)>(); }
+    rhi::ShaderBlob triangles_batch_vert() { return rhi::shader<std::to_array(triangles_batch_vert_array)>(); }
+    rhi::ShaderBlob triangles_frag() { return rhi::shader<std::to_array(triangles_frag_compat_array)>(); }
 }
 
 namespace simple_renderer {
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Wc23-extensions"
     constexpr char vert_array[] = {
-    #embed "shaders/simple_renderer.vert.spv"
+    #embed "shaders/simple_renderer.vert.blob"
     };
     constexpr char frag_array[] = {
-    #embed "shaders/simple_renderer.frag.spv"
+    #embed "shaders/simple_renderer.frag.blob"
     };
     #pragma clang diagnostic pop
 
-    constexpr std::array vert_shader = convert<std::to_array(vert_array), uint32_t>();
-    constexpr std::array frag_shader = convert<std::to_array(frag_array), uint32_t>();
-
-    rhi::ShaderBlob vert() { return {.spirv = vert_shader}; }
-    rhi::ShaderBlob frag() { return {.spirv = frag_shader}; }
+    rhi::ShaderBlob vert() { return rhi::shader<std::to_array(vert_array)>(); }
+    rhi::ShaderBlob frag() { return rhi::shader<std::to_array(frag_array)>(); }
 }
 
 }

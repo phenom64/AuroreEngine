@@ -6,6 +6,7 @@
 module;
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -304,5 +305,38 @@ struct ShaderBlob {
   std::string_view glsl{};
   const char *entry{"main"};
 };
+
+namespace detail {
+#if defined(AUROREENGINE_BACKEND_GLES32)
+template <std::array Bytes>
+  requires(sizeof(typename decltype(Bytes)::value_type) == 1)
+inline constexpr auto kGlslShaderChars = []() consteval {
+  std::array<char, Bytes.size() + 1> out{};
+  for (std::size_t i = 0; i < Bytes.size(); ++i)
+    out[i] = static_cast<char>(Bytes[i]);
+  out[Bytes.size()] = '\0';
+  return out;
+}();
+#else
+template <std::array Bytes>
+  requires(sizeof(typename decltype(Bytes)::value_type) == 1)
+inline constexpr auto kSpirvShaderWords = []() consteval {
+  static_assert(Bytes.size() % sizeof(std::uint32_t) == 0,
+                "SPIR-V shader blob size must be a multiple of 4 bytes");
+  return std::bit_cast<std::array<std::uint32_t, Bytes.size() / sizeof(std::uint32_t)>>(Bytes);
+}();
+#endif
+} // namespace detail
+
+template <std::array Bytes>
+  requires(sizeof(typename decltype(Bytes)::value_type) == 1)
+constexpr ShaderBlob shader(const char *entry = "main") noexcept {
+#if defined(AUROREENGINE_BACKEND_GLES32)
+  const auto &chars = detail::kGlslShaderChars<Bytes>;
+  return {.glsl = std::string_view(chars.data(), Bytes.size()), .entry = entry};
+#else
+  return {.spirv = detail::kSpirvShaderWords<Bytes>, .entry = entry};
+#endif
+}
 
 } // namespace auroreengine::rhi
