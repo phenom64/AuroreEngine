@@ -1754,6 +1754,7 @@ export class window
             }
             rhiDevice = std::make_unique<rhi::Device>(physicalDevice, device.get(), allocator,
                 pipelineCache.get(), static_cast<std::uint32_t>(MAX_FRAMES_IN_FLIGHT));
+            rhiDevice->set_queue(graphicsQueue, queueFamilyIndices.graphicsFamily.value(), &queueLock);
         }
 
         int rateDeviceSuitability(vk::PhysicalDevice phyDev) {

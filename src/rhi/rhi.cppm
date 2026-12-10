@@ -15,6 +15,7 @@ module;
 #include <map>
 #include <tuple>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -965,8 +966,14 @@ public:
   // Whole-image replacement of an engine texture (loader-created) from
   // tightly packed staging; marks it loaded. Outside a render pass.
   void upload(auroreengine::texture &texture, const Buffer &staging);
+  // Copies a single-sample target's color into a texture of the same size
+  // and pixel size (e.g. RGBA8 Unorm into RGBA8 sRGB, bits unchanged).
+  void copy(const RenderTarget &source, auroreengine::texture &destination);
   void read_back(const Texture &texture, Buffer &destination);
   void read_back(const RenderTarget &target, Buffer &destination) { read_back(target.color_, destination); }
+  // A loaded texture's pixels (RGBA8, rows packed) for tests and captures;
+  // the texture must come from resource_loader::make_readable_texture().
+  void read_back(const auroreengine::texture &texture, Buffer &destination);
 
   [[nodiscard]] PassRef pass() const noexcept { return pass_; }
   [[nodiscard]] Extent2D extent() const noexcept { return extent_; }
@@ -1022,6 +1029,66 @@ public:
   }
   Device(const Device &) = delete;
   Device &operator=(const Device &) = delete;
+
+  // The queue submit()/execute() run on, its family, and the lock guarding
+  // it against the window's own submissions. Set by the window.
+  void set_queue(vk::Queue queue, std::uint32_t family, std::recursive_mutex *lock) {
+    queue_ = queue;
+    queue_family_ = family;
+    queue_lock_ = lock;
+    pool_.reset();
+  }
+
+  // Work recorded and submitted outside the frame loop.
+  class Submission {
+  public:
+    Submission() = default;
+    // Blocks until the GPU has finished the work.
+    void wait() {
+      if (!fence_) return;
+      if (device_.waitForFences(fence_.get(), vk::True, UINT64_MAX) != vk::Result::eSuccess)
+        throw std::runtime_error("rhi: waiting for a submission failed");
+      fence_.reset();
+      command_.reset();
+    }
+    [[nodiscard]] bool done() const { return !fence_ || device_.getFenceStatus(fence_.get()) == vk::Result::eSuccess; }
+
+  private:
+    friend class Device;
+    vk::Device device_{};
+    vk::UniqueFence fence_{};
+    vk::UniqueCommandBuffer command_{};
+  };
+  // Records record(CommandList&) into a fresh command list and submits it;
+  // for tools, tests and loads that are not part of a frame. Call from the
+  // thread that owns this device.
+  template <typename Record> [[nodiscard]] Submission submit(Record &&record) {
+    if (!queue_) throw std::logic_error("rhi::Device::submit before set_queue");
+    if (!pool_)
+      pool_ = device_.createCommandPoolUnique(
+          vk::CommandPoolCreateInfo(vk::CommandPoolCreateFlagBits::eTransient, queue_family_));
+    Submission out;
+    out.device_ = device_;
+    out.command_ = std::move(device_.allocateCommandBuffersUnique(
+        vk::CommandBufferAllocateInfo(pool_.get(), vk::CommandBufferLevel::ePrimary, 1))[0]);
+    out.command_->begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+    {
+      CommandList list(*this, out.command_.get());
+      std::forward<Record>(record)(list);
+    }
+    out.command_->end();
+    out.fence_ = device_.createFenceUnique({});
+    const vk::CommandBuffer command = out.command_.get();
+    if (queue_lock_) {
+      std::scoped_lock guard(*queue_lock_);
+      queue_.submit(vk::SubmitInfo({}, {}, command), out.fence_.get());
+    } else {
+      queue_.submit(vk::SubmitInfo({}, {}, command), out.fence_.get());
+    }
+    return out;
+  }
+  // submit() and wait for the GPU to finish.
+  template <typename Record> void execute(Record &&record) { submit(std::forward<Record>(record)).wait(); }
 
   struct MemoryBudget { std::uint64_t usage{}, budget{}; };
   // Device memory in use and available to this process, summed over heaps.
@@ -1265,6 +1332,10 @@ private:
   vk::PhysicalDevice physical_{};
   vk::Device device_{};
   vma::Allocator allocator_{};
+  vk::Queue queue_{};
+  std::uint32_t queue_family_{};
+  std::recursive_mutex *queue_lock_{};
+  vk::UniqueCommandPool pool_{};
   vk::PipelineCache cache_{};
   DescriptorArena arena_{};
   TransientRing ring_{};
@@ -1295,6 +1366,63 @@ void CommandList::upload(auroreengine::texture &tex, const Buffer &staging) {
                                               vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored,
                                               vk::QueueFamilyIgnored, tex.image, range));
   tex.loaded.store(true, std::memory_order_release);
+}
+
+void CommandList::copy(const RenderTarget &source, auroreengine::texture &tex) {
+  if (pass_) throw std::logic_error("rhi::CommandList::copy inside a render pass");
+  const auto &from = source.color_;
+  if (!from || from.desc_.samples != SampleCount::e1 || static_cast<int>(from.desc_.extent.width) != tex.width ||
+      static_cast<int>(from.desc_.extent.height) != tex.height)
+    throw std::invalid_argument("rhi::CommandList::copy needs a single-sample source the texture's size");
+  const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+  const bool sampled = tex.loaded.load(std::memory_order_acquire);
+  const auto read = vk::ImageLayout::eShaderReadOnlyOptimal;
+  const std::array before{
+      // The source was last written by a pass or a transfer.
+      vk::ImageMemoryBarrier(vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eTransferRead, read,
+                             vk::ImageLayout::eTransferSrcOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
+                             from.image_, range),
+      vk::ImageMemoryBarrier(sampled ? vk::AccessFlags(vk::AccessFlagBits::eShaderRead) : vk::AccessFlags{},
+                             vk::AccessFlagBits::eTransferWrite, sampled ? read : vk::ImageLayout::eUndefined,
+                             vk::ImageLayout::eTransferDstOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
+                             tex.image, range),
+  };
+  cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, nullptr,
+                       nullptr, before);
+  const vk::ImageSubresourceLayers layers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+  cmd_.copyImage(from.image_, vk::ImageLayout::eTransferSrcOptimal, tex.image, vk::ImageLayout::eTransferDstOptimal,
+                 vk::ImageCopy(layers, {}, layers, {}, vk::Extent3D(from.desc_.extent.width, from.desc_.extent.height, 1)));
+  const std::array after{
+      vk::ImageMemoryBarrier(vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead,
+                             vk::ImageLayout::eTransferSrcOptimal, read, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
+                             from.image_, range),
+      vk::ImageMemoryBarrier(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead,
+                             vk::ImageLayout::eTransferDstOptimal, read, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
+                             tex.image, range),
+  };
+  cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, nullptr,
+                       nullptr, after);
+  tex.loaded.store(true, std::memory_order_release);
+}
+
+void CommandList::read_back(const auroreengine::texture &tex, Buffer &destination) {
+  if (pass_) throw std::logic_error("rhi::CommandList::read_back inside a render pass");
+  if (!tex.loaded.load(std::memory_order_acquire)) throw std::logic_error("rhi::CommandList::read_back of an unloaded texture");
+  const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+  const auto read = vk::ImageLayout::eShaderReadOnlyOptimal, src = vk::ImageLayout::eTransferSrcOptimal;
+  cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, nullptr, nullptr,
+                       vk::ImageMemoryBarrier(vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eTransferRead, read, src,
+                                              vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, tex.image, range));
+  cmd_.copyImageToBuffer(tex.image, src, destination.buffer_,
+                         vk::BufferImageCopy(0, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1), {},
+                                             vk::Extent3D(static_cast<std::uint32_t>(tex.width),
+                                                          static_cast<std::uint32_t>(tex.height), 1)));
+  cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, nullptr, nullptr,
+                       vk::ImageMemoryBarrier(vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead, src, read,
+                                              vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, tex.image, range));
+  cmd_.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {},
+                       vk::MemoryBarrier(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead), nullptr,
+                       nullptr);
 }
 
 void CommandList::read_back(const Texture &tex, Buffer &destination) {

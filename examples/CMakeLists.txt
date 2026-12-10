@@ -14,7 +14,7 @@ foreach(EXAMPLE ${EXAMPLES})
   add_executable(${EXAMPLE} ${EXAMPLE}.cpp)
   target_compile_features(${EXAMPLE} PRIVATE cxx_std_23)
   target_link_libraries(${EXAMPLE} PRIVATE auroreengine::auroreengine)
-  target_compile_options(${EXAMPLE} PRIVATE --embed-dir=${CMAKE_CURRENT_SOURCE_DIR})
+  set_target_properties(${EXAMPLE} PROPERTIES CXX_SCAN_FOR_MODULES ON)
 endforeach()
 
 if(TARGET transparency)

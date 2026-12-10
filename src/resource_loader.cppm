@@ -252,6 +252,12 @@ export class resource_loader
         [[nodiscard]] texture make_texture(int width, int height, texture_encoding encoding = texture_encoding::srgb) const {
             return texture(device, allocator, width, height, vk::ImageUsageFlagBits::eSampled, format_of(encoding));
         }
+        // A sized texture rhi::CommandList::read_back can copy from (captures,
+        // tests); ordinary textures skip the extra usage.
+        [[nodiscard]] texture make_readable_texture(int width, int height, texture_encoding encoding = texture_encoding::srgb) const {
+            return texture(device, allocator, width, height,
+                vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc, format_of(encoding));
+        }
         // Drains the device before textures that may still be sampled are freed.
         void wait_idle() const { device.waitIdle(); }
 
