@@ -27,6 +27,12 @@ if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
   target_compile_features(aurore_swapchain_policy_tests PRIVATE cxx_std_23)
   set_target_properties(aurore_swapchain_policy_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
   add_test(NAME aurore_swapchain_policy_tests COMMAND aurore_swapchain_policy_tests)
+
+  add_executable(aurore_pipeline_cache_policy_tests integration/pipeline_cache_policy_tests.cpp)
+  target_link_libraries(aurore_pipeline_cache_policy_tests PRIVATE Vulkan::Headers)
+  target_compile_features(aurore_pipeline_cache_policy_tests PRIVATE cxx_std_23)
+  set_target_properties(aurore_pipeline_cache_policy_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+  add_test(NAME aurore_pipeline_cache_policy_tests COMMAND aurore_pipeline_cache_policy_tests)
 endif()
 
 add_executable(aurore_queue_family_policy_tests integration/queue_family_policy_tests.cpp)

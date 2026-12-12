@@ -60,6 +60,7 @@ module;
 #endif
 #include <SDL2/SDL_video.h>
 #if !defined(AUROREENGINE_BACKEND_GLES32)
+#include "pipeline_cache_policy.hpp"
 #include <SDL2/SDL_vulkan.h>
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_hpp_macros.hpp>
@@ -309,14 +310,8 @@ export class window
                         spdlog::debug("Saving pipeline cache of {} bytes", data.size()*sizeof(decltype(data)::value_type));
                         auto path = get_cache_dir() / config.name / "pipeline_cache.bin";
 
-                        if(!std::filesystem::exists(path.parent_path()))
-                            std::filesystem::create_directories(path.parent_path());
-
-                        std::ofstream out(path, std::ios::binary);
-                        if(out) {
-                            std::ranges::copy(data, std::ostream_iterator<uint8_t>(out));
-                        } else {
-                            spdlog::warn("Failed to open pipeline cache for writing: {}", path.string());
+                        if(!data.empty() && !detail::write_pipeline_cache_file(path, data)) {
+                            spdlog::warn("Failed to write pipeline cache: {}", path.string());
                         }
                     } catch(const std::exception& e) {
                         spdlog::warn("Failed to save pipeline cache: {}", e.what());
@@ -1753,20 +1748,26 @@ export class window
 #endif
 
             {
-                auto path = get_cache_dir() / config.name / "pipeline_cache.bin";
-
-                std::ifstream in(path, std::ios::binary);
-                if(in) {
-                    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-                    spdlog::debug("Loaded pipeline cache of {} bytes", data.size()*sizeof(decltype(data)::value_type));
-                    vk::PipelineCacheCreateInfo cache_info({}, data.size(), data.data());
-                    pipelineCache = device->createPipelineCacheUnique(cache_info);
-                }
-                else {
-                    spdlog::debug("No existing pipeline cache found");
-                    vk::PipelineCacheCreateInfo cache_info({}, 0, nullptr);
-                    pipelineCache = device->createPipelineCacheUnique(cache_info);
-                }
+                const auto path = get_cache_dir() / config.name / "pipeline_cache.bin";
+                const auto props = physicalDevice.getProperties();
+                const std::span<const std::uint8_t, VK_UUID_SIZE> uuid(props.pipelineCacheUUID.data(), VK_UUID_SIZE);
+                pipelineCache = detail::create_pipeline_cache_with_fallback(
+                    path,
+                    props.vendorID,
+                    props.deviceID,
+                    uuid,
+                    [this](std::size_t size, const void* data) {
+                        if(size > 0 && data != nullptr) {
+                            spdlog::debug("Loading pipeline cache of {} bytes", size);
+                        } else {
+                            spdlog::debug("Creating empty pipeline cache");
+                        }
+                        vk::PipelineCacheCreateInfo cache_info({}, size, data);
+                        return device->createPipelineCacheUnique(cache_info);
+                    },
+                    [](std::string_view message) {
+                        spdlog::warn("{}", message);
+                    });
             }
             rhiDevice = std::make_unique<rhi::Device>(physicalDevice, device.get(), allocator,
                 pipelineCache.get(), static_cast<std::uint32_t>(MAX_FRAMES_IN_FLIGHT));
