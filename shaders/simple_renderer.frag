@@ -14,8 +14,10 @@ layout(location = 0) out vec4 outColor;
 
 layout(push_constant) uniform RenderParams
 {
-	vec2 blur[4];
-	float border_radius[4];
+	// blur[0..3] and border_radius[0..3] as the C++ side packs them (vec2[4],
+	// float[4]), declared so std140 (GLES uniform blocks) matches too.
+	vec4 blur[2];
+	vec4 border_radius;
 	float aspect_ratio;
 	float radius_px;
 	float edge_falloff_px;
@@ -38,10 +40,10 @@ float edge_factor(vec2 interval, float coordinate)
 
 void main()
 {
-	float xp = edge_factor(params.blur[0], inTexCoord.x);
-	float xn = edge_factor(params.blur[1], 1.0 - inTexCoord.x);
-	float yp = edge_factor(params.blur[2], inTexCoord.y);
-	float yn = edge_factor(params.blur[3], 1.0 - inTexCoord.y);
+	float xp = edge_factor(params.blur[0].xy, inTexCoord.x);
+	float xn = edge_factor(params.blur[0].zw, 1.0 - inTexCoord.x);
+	float yp = edge_factor(params.blur[1].xy, inTexCoord.y);
+	float yn = edge_factor(params.blur[1].zw, 1.0 - inTexCoord.y);
 	float f1 = xp * xn * yp * yn;
 
 	if(params.size_px.x > 0.0 && (params.radius_px > 0.0 || params.edge_falloff_px != 0.0)) {

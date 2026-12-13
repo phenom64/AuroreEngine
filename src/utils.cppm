@@ -32,7 +32,9 @@ module;
 export module auroreengine:utils;
 
 import :debug;
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
+#endif
 
 namespace auroreengine {
 
@@ -59,6 +61,7 @@ namespace {
     static_assert(convert<test_array2, uint16_t>() == test_array2);
 }
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 export struct gpu_features {
     vk::PhysicalDeviceFeatures features;
     vk::PhysicalDeviceVulkan12Features vulkan12Features;
@@ -117,6 +120,7 @@ export UniquePipelineMap createPipelines(
     }
     return pipelines;
 }
+#endif
 
 export enum class loading_state {
     none,
@@ -228,7 +232,8 @@ export void save_bmp(std::span<const char> data, int width, int height, const st
     out.write(data.data(), data.size());
 }
 
-void terminal_output(std::span<const char> data, vk::Extent2D extent, std::ostream& out) {
+void terminal_output(std::span<const char> data, std::uint32_t width, std::uint32_t height, std::ostream& out) {
+    struct { std::uint32_t width, height; } extent{width, height};
     std::cout << "\033[2J\033[0;0H";
 #if __linux__
     struct winsize w{};

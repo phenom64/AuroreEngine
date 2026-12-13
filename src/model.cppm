@@ -16,8 +16,10 @@ module;
 export module auroreengine:model;
 
 import glm;
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 import vulkan_hpp;
 import vma;
+#endif
 
 import :utils;
 
@@ -29,6 +31,7 @@ export struct vertex_data
     glm::vec3 normal;
     glm::vec2 texCoord;
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
     static std::array<vk::VertexInputAttributeDescription, 3> attributes(uint32_t binding) {
         return {
             vk::VertexInputAttributeDescription(0, binding, vk::Format::eR32G32B32Sfloat, offsetof(vertex_data, position)),
@@ -36,6 +39,7 @@ export struct vertex_data
             vk::VertexInputAttributeDescription(2, binding, vk::Format::eR32G32Sfloat, offsetof(vertex_data, texCoord)),
         };
     }
+#endif
 };
 
 export struct abstract_model {
@@ -51,8 +55,10 @@ export struct abstract_model {
         this->vertexCount = static_cast<int>(vertices.size());
         this->indexCount = static_cast<int>(indices.size());
     };
+#if !defined(AUROREENGINE_BACKEND_GLES32)
     [[nodiscard]] virtual std::tuple<vk::Buffer, vk::DeviceSize> get_vertex_buffer() const = 0;
     [[nodiscard]] virtual std::tuple<vk::Buffer, vk::DeviceSize> get_index_buffer() const = 0;
+#endif
 
     int indexCount = -1;
     int vertexCount = -1;
@@ -64,6 +70,7 @@ export struct abstract_model {
         friend class resource_loader;
 };
 
+#if !defined(AUROREENGINE_BACKEND_GLES32)
 export struct model : public abstract_model
 {
     model(vk::Device device, vma::Allocator allocator)
@@ -108,5 +115,6 @@ export struct model : public abstract_model
     glm::vec3 min = glm::vec3(std::numeric_limits<float>::max());
     glm::vec3 max = glm::vec3(std::numeric_limits<float>::lowest());
 };
+#endif
 
 }

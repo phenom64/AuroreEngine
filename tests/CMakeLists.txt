@@ -19,12 +19,21 @@ endfunction()
 
 aurore_add_v2_test(aurore_v2_time_tests v2/core/time_tests.cpp)
 aurore_add_v2_test(aurore_v2_draw_list_tests v2/ui/minimal_draw_list_tests.cpp)
+aurore_add_v2_test(aurore_v2_button_repeat_tests v2/input/button_repeat_tests.cpp)
 
-add_executable(aurore_swapchain_policy_tests integration/swapchain_policy_tests.cpp)
-target_link_libraries(aurore_swapchain_policy_tests PRIVATE Vulkan::Headers)
-target_compile_features(aurore_swapchain_policy_tests PRIVATE cxx_std_23)
-set_target_properties(aurore_swapchain_policy_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
-add_test(NAME aurore_swapchain_policy_tests COMMAND aurore_swapchain_policy_tests)
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  add_executable(aurore_swapchain_policy_tests integration/swapchain_policy_tests.cpp)
+  target_link_libraries(aurore_swapchain_policy_tests PRIVATE Vulkan::Headers)
+  target_compile_features(aurore_swapchain_policy_tests PRIVATE cxx_std_23)
+  set_target_properties(aurore_swapchain_policy_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+  add_test(NAME aurore_swapchain_policy_tests COMMAND aurore_swapchain_policy_tests)
+
+  add_executable(aurore_pipeline_cache_policy_tests integration/pipeline_cache_policy_tests.cpp)
+  target_link_libraries(aurore_pipeline_cache_policy_tests PRIVATE Vulkan::Headers)
+  target_compile_features(aurore_pipeline_cache_policy_tests PRIVATE cxx_std_23)
+  set_target_properties(aurore_pipeline_cache_policy_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+  add_test(NAME aurore_pipeline_cache_policy_tests COMMAND aurore_pipeline_cache_policy_tests)
+endif()
 
 add_executable(aurore_queue_family_policy_tests integration/queue_family_policy_tests.cpp)
 target_compile_features(aurore_queue_family_policy_tests PRIVATE cxx_std_23)
@@ -69,6 +78,10 @@ if(AUROREENGINE_FONT_TEST_DATA_DIR AND
       "PATH=path_list_prepend:${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<IF:$<CONFIG:Debug>,debug/bin,bin>")
   endif()
 endif()
+
+add_executable(aurore_one_shot_player_tests integration/one_shot_player.cpp)
+target_link_libraries(aurore_one_shot_player_tests PRIVATE auroreengine::auroreengine)
+add_test(NAME aurore_one_shot_player_tests COMMAND aurore_one_shot_player_tests)
 
 add_executable(aurore_large_texture_upload_tests EXCLUDE_FROM_ALL integration/large_texture_upload.cpp)
 target_link_libraries(aurore_large_texture_upload_tests PRIVATE auroreengine::auroreengine)

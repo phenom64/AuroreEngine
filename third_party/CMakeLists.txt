@@ -1,25 +1,27 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-add_library(${PROJECT_NAME}_VulkanHppModule STATIC)
-target_sources(${PROJECT_NAME}_VulkanHppModule PUBLIC
-  FILE_SET CXX_MODULES
-  BASE_DIRS ${vulkan-hpp_SOURCE_DIR}/vulkan
-  FILES ${vulkan-hpp_SOURCE_DIR}/vulkan/vulkan.cppm
-)
-target_include_directories(${PROJECT_NAME}_VulkanHppModule BEFORE PUBLIC
-  ${vulkan-hpp_SOURCE_DIR}
-)
-if(EXISTS "${vulkan-hpp_SOURCE_DIR}/Vulkan-Headers/include")
-  target_include_directories(${PROJECT_NAME}_VulkanHppModule BEFORE PUBLIC
-    ${vulkan-hpp_SOURCE_DIR}/Vulkan-Headers/include
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  add_library(${PROJECT_NAME}_VulkanHppModule STATIC)
+  target_sources(${PROJECT_NAME}_VulkanHppModule PUBLIC
+    FILE_SET CXX_MODULES
+    BASE_DIRS ${vulkan-hpp_SOURCE_DIR}/vulkan
+    FILES ${vulkan-hpp_SOURCE_DIR}/vulkan/vulkan.cppm
   )
-else()
-  target_include_directories(${PROJECT_NAME}_VulkanHppModule PUBLIC ${Vulkan_INCLUDE_DIRS})
+  target_include_directories(${PROJECT_NAME}_VulkanHppModule BEFORE PUBLIC
+    ${vulkan-hpp_SOURCE_DIR}
+  )
+  if(EXISTS "${vulkan-hpp_SOURCE_DIR}/Vulkan-Headers/include")
+    target_include_directories(${PROJECT_NAME}_VulkanHppModule BEFORE PUBLIC
+      ${vulkan-hpp_SOURCE_DIR}/Vulkan-Headers/include
+    )
+  else()
+    target_include_directories(${PROJECT_NAME}_VulkanHppModule PUBLIC ${Vulkan_INCLUDE_DIRS})
+  endif()
+  target_compile_definitions(${PROJECT_NAME}_VulkanHppModule PUBLIC VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1)
+  target_compile_options(${PROJECT_NAME}_VulkanHppModule PUBLIC
+    $<$<COMPILE_LANG_AND_ID:CXX,Clang,GNU>:-Wno-deprecated-declarations>)
 endif()
-target_compile_definitions(${PROJECT_NAME}_VulkanHppModule PUBLIC VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1)
-target_compile_options(${PROJECT_NAME}_VulkanHppModule PUBLIC
-  $<$<COMPILE_LANG_AND_ID:CXX,Clang,GNU>:-Wno-deprecated-declarations>)
 
 add_library(${PROJECT_NAME}_spdlogModule STATIC)
 target_sources(${PROJECT_NAME}_spdlogModule PUBLIC FILE_SET CXX_MODULES FILES spdlog.cppm)
@@ -65,16 +67,20 @@ add_library(${PROJECT_NAME}_glmModule STATIC)
 target_sources(${PROJECT_NAME}_glmModule PUBLIC FILE_SET CXX_MODULES FILES glm.cppm)
 target_link_libraries(${PROJECT_NAME}_glmModule PUBLIC glm::glm)
 
-add_library(${PROJECT_NAME}_vmaModule STATIC)
-target_sources(${PROJECT_NAME}_vmaModule PUBLIC FILE_SET CXX_MODULES FILES vma.cppm)
-target_link_libraries(${PROJECT_NAME}_vmaModule PUBLIC ${PROJECT_NAME}_VulkanHppModule VulkanMemoryAllocator-Hpp)
+if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+  add_library(${PROJECT_NAME}_vmaModule STATIC)
+  target_sources(${PROJECT_NAME}_vmaModule PUBLIC FILE_SET CXX_MODULES FILES vma.cppm)
+  target_link_libraries(${PROJECT_NAME}_vmaModule PUBLIC ${PROJECT_NAME}_VulkanHppModule VulkanMemoryAllocator-Hpp)
+endif()
 
 if(AUROREENGINE_ALIAS_MODULES)
-  add_library(auroreengine::VulkanHppModule ALIAS ${PROJECT_NAME}_VulkanHppModule)
+  if(AUROREENGINE_BACKEND STREQUAL "VULKAN")
+    add_library(auroreengine::VulkanHppModule ALIAS ${PROJECT_NAME}_VulkanHppModule)
+    add_library(auroreengine::vmaModule ALIAS ${PROJECT_NAME}_vmaModule)
+  endif()
   add_library(auroreengine::spdlogModule ALIAS ${PROJECT_NAME}_spdlogModule)
   add_library(auroreengine::sdl2Module ALIAS ${PROJECT_NAME}_sdl2Module)
   add_library(auroreengine::glmModule ALIAS ${PROJECT_NAME}_glmModule)
-  add_library(auroreengine::vmaModule ALIAS ${PROJECT_NAME}_vmaModule)
 endif()
 
 find_file(sdl_hints_h SDL_hints.h PATHS ${sdl_include_dirs})
