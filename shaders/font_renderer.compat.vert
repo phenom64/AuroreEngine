@@ -25,8 +25,15 @@ layout(binding = 0, std140) uniform UBO
 
 void main()
 {
-	outTexCoord = inTexCoord;
+	const vec2 offsets[4] = vec2[4](
+		vec2(0.0, 0.0),
+		vec2(0.0, 1.0),
+		vec2(1.0, 0.0),
+		vec2(1.0, 1.0)
+	);
+	vec2 offset = offsets[gl_VertexIndex & 3];
+	outTexCoord = (inTexCoord + offset * inSize) / uni.textureSize;
 	outColor = inColor;
 
-	gl_Position = uni.matrix * vec4(inPosition, 0.0, 1.0);
+	gl_Position = uni.matrix * vec4(inPosition + offset * inSize, 0.0, 1.0);
 }
