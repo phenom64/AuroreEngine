@@ -18,20 +18,9 @@ module;
 export module auroreengine:video_surface;
 
 import :rhi;
+import :shaders;
 
 namespace auroreengine {
-
-namespace video_surface_detail {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"
-constexpr char vert_bytes[] = {
-#embed "shaders/rhi_fullscreen.vert.blob"
-};
-constexpr char frag_bytes[] = {
-#embed "shaders/video_surface.frag.blob"
-};
-#pragma clang diagnostic pop
-} // namespace video_surface_detail
 
 export enum class video_layout : std::uint8_t {
   rgba,    // one plane, 4 bytes per pixel
@@ -189,8 +178,8 @@ private:
           return rhi::BindingDesc{.binding = b, .type = rhi::BindingType::Texture, .stages = rhi::ShaderStage::Fragment};
         };
         pipeline_ = device_->create_pipeline({
-            .vertex = rhi::shader<std::to_array(video_surface_detail::vert_bytes)>(),
-            .fragment = rhi::shader<std::to_array(video_surface_detail::frag_bytes)>(),
+            .vertex = shaders::video_surface::vert(),
+            .fragment = shaders::video_surface::frag(),
             .bindings = {tex(0), tex(1), tex(2)},
             .push_constant_size = sizeof(Conversion),
             .push_constant_stages = rhi::ShaderStage::Fragment,

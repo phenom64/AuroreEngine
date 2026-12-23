@@ -12,20 +12,9 @@ module;
 export module auroreengine:backdrop_blur;
 
 import :rhi;
+import :shaders;
 
 namespace auroreengine {
-
-namespace backdrop_blur_detail {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"
-constexpr char vert_bytes[] = {
-#embed "shaders/rhi_fullscreen.vert.blob"
-};
-constexpr char frag_bytes[] = {
-#embed "shaders/backdrop_blur.frag.blob"
-};
-#pragma clang diagnostic pop
-} // namespace backdrop_blur_detail
 
 // Full-frame backdrop blur as plain fragment passes (no compute, no storage
 // images), so it runs on every backend. Radius r picks the level:
@@ -38,8 +27,8 @@ public:
   explicit backdrop_blur(rhi::Device &device) : device_(&device) {
     sampler_ = device.create_sampler(rhi::SamplerDesc::nearest_clamp());
     pipeline_ = device.create_pipeline({
-        .vertex = rhi::shader<std::to_array(backdrop_blur_detail::vert_bytes)>(),
-        .fragment = rhi::shader<std::to_array(backdrop_blur_detail::frag_bytes)>(),
+        .vertex = shaders::backdrop_blur::vert(),
+        .fragment = shaders::backdrop_blur::frag(),
         .bindings = {{.binding = 0, .type = rhi::BindingType::Texture, .stages = rhi::ShaderStage::Fragment}},
         .push_constant_size = sizeof(Push),
         .push_constant_stages = rhi::ShaderStage::Fragment,

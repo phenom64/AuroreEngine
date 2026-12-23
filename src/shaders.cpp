@@ -11,6 +11,8 @@ module auroreengine;
 
 import :rhi;
 
+// Embed shaders here, not in module interfaces: clang 19 crashes emitting a
+// #embed array there unless it is in an unnamed namespace.
 namespace auroreengine::shaders {
 
 namespace font_renderer {
@@ -72,6 +74,36 @@ namespace simple_renderer {
     };
     constexpr char frag_array[] = {
     #embed "shaders/simple_renderer.frag.blob"
+    };
+    #pragma clang diagnostic pop
+
+    rhi::ShaderBlob vert() { return rhi::shader<std::to_array(vert_array)>(); }
+    rhi::ShaderBlob frag() { return rhi::shader<std::to_array(frag_array)>(); }
+}
+
+namespace backdrop_blur {
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wc23-extensions"
+    constexpr char vert_array[] = {
+    #embed "shaders/rhi_fullscreen.vert.blob"
+    };
+    constexpr char frag_array[] = {
+    #embed "shaders/backdrop_blur.frag.blob"
+    };
+    #pragma clang diagnostic pop
+
+    rhi::ShaderBlob vert() { return rhi::shader<std::to_array(vert_array)>(); }
+    rhi::ShaderBlob frag() { return rhi::shader<std::to_array(frag_array)>(); }
+}
+
+namespace video_surface {
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wc23-extensions"
+    constexpr char vert_array[] = {
+    #embed "shaders/rhi_fullscreen.vert.blob"
+    };
+    constexpr char frag_array[] = {
+    #embed "shaders/video_surface.frag.blob"
     };
     #pragma clang diagnostic pop
 

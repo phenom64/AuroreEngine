@@ -30,4 +30,14 @@ namespace simple_renderer {
     rhi::ShaderBlob frag();
 }
 
+namespace backdrop_blur {
+    rhi::ShaderBlob vert();
+    rhi::ShaderBlob frag();
+}
+
+namespace video_surface {
+    rhi::ShaderBlob vert();
+    rhi::ShaderBlob frag();
+}
+
 }
